@@ -27,6 +27,7 @@ use pocket_spec::{self as spec, draw_op};
 pub mod abi;
 pub mod incremental;
 pub(crate) mod scene;
+mod span;
 mod surface;
 #[cfg(test)]
 mod differential_tests;
@@ -248,6 +249,17 @@ pub(crate) fn blend_rgba_fill_span<const ARGB: bool>(
         fill_opaque_span::<ARGB>(span, r, g, b);
         return;
     }
+    #[cfg(pocket_simd_fill)]
+    if span.len() >= 4 * span::MIN_FILL {
+        let mut color = pixel_bytes::<ARGB>(r, g, b);
+        color[3] = a as u8;
+        return span::fill(span, color);
+    }
+    blend_rgba_fill_portable::<ARGB>(span, r, g, b, a);
+}
+
+#[inline]
+fn blend_rgba_fill_portable<const ARGB: bool>(span: &mut [u8], r: u32, g: u32, b: u32, a: u32) {
     if let Some(words) = aligned_words_mut::<u32>(span) {
         let ia = 255 - a;
         let (c0, c2) = if ARGB { (b, r) } else { (r, b) };
@@ -270,6 +282,19 @@ pub(crate) fn blend_rgba_fill_span<const ARGB: bool>(
 
 #[inline]
 pub(crate) fn blend_rgba_span_colors<const ARGB: bool>(span: &mut [u8], colors: &[u32]) {
+    // The kernel classifies alpha per block. Only scan the remaining pixels here.
+    #[cfg(pocket_simd_blend)]
+    let (span, colors) = if colors.len() >= span::MIN_BLEND {
+        let done = span::blend_prefix::<ARGB>(span, span::rgba_bytes(colors));
+        (&mut span[done * 4..], &colors[done..])
+    } else {
+        (span, colors)
+    };
+    blend_rgba_colors_portable::<ARGB>(span, colors);
+}
+
+#[inline]
+fn blend_rgba_colors_portable<const ARGB: bool>(span: &mut [u8], colors: &[u32]) {
     if colors.is_empty() {
         return;
     }
@@ -332,6 +357,16 @@ pub(crate) fn blend_coverage_rgba_span<const ARGB: bool>(
     if coverages.is_empty() || a == 0 {
         return;
     }
+    #[cfg(pocket_simd_blend)]
+    let (span, coverages) = {
+        let mut color = pixel_bytes::<ARGB>(r, g, b);
+        color[3] = a.min(255) as u8;
+        let done = span::coverage_prefix(span, coverages, color);
+        if done == coverages.len() {
+            return;
+        }
+        (&mut span[4 * done..], &coverages[done..])
+    };
     let mut or_c = 0u8;
     let mut and_c = 0xffu8;
     for &c in coverages {
@@ -773,6 +808,8 @@ fn blit_rgb565_to_rgb565_native(dst: &mut [u16], src: &[u8]) {
 
 #[inline]
 pub(crate) fn blit_psm5650_to_rgba_span<const ARGB: bool>(dst: &mut [u8], src: &[u8]) {
+    #[cfg(pocket_simd_blend)]
+    let (dst, src) = span::expand_565(dst, src, ARGB);
     if let Some(dst32) = aligned_words_mut::<u32>(dst) {
         for (d, s) in dst32.iter_mut().zip(src.as_chunks::<2>().0) {
             let px16 = u16::from_le_bytes(*s) as u32;
@@ -805,6 +842,8 @@ pub(crate) fn blit_psm5650_to_rgba_span<const ARGB: bool>(dst: &mut [u8], src: &
 
 #[inline]
 pub(crate) fn blit_rgb565_to_rgba_span<const ARGB: bool>(dst: &mut [u8], src: &[u8]) {
+    #[cfg(pocket_simd_blend)]
+    let (dst, src) = span::expand_565(dst, src, !ARGB);
     if let Some(dst32) = aligned_words_mut::<u32>(dst) {
         for (d, s) in dst32.iter_mut().zip(src.as_chunks::<2>().0) {
             let px16 = u16::from_le_bytes(*s) as u32;
@@ -837,6 +876,11 @@ pub(crate) fn blit_rgb565_to_rgba_span<const ARGB: bool>(dst: &mut [u8], src: &[
 
 #[inline]
 pub(crate) fn blit_psm8888_to_rgba_span<const ARGB: bool>(dst: &mut [u8], src: &[u8]) {
+    #[cfg(pocket_simd_blend)]
+    let (dst, src) = {
+        let bytes = span::blend_prefix::<ARGB>(dst, src.as_chunks::<4>().0) * 4;
+        (&mut dst[bytes..], &src[bytes..])
+    };
     let src_px = src.as_chunks::<4>().0;
     let len = src_px.len();
     if !ARGB {
@@ -884,6 +928,11 @@ pub(crate) fn blit_psm8888_to_rgba_span<const ARGB: bool>(dst: &mut [u8], src: &
 
 #[inline]
 fn blit_psm8888_to_rgb565_native(dst: &mut [u16], src: &[u8]) {
+    #[cfg(pocket_simd_blend)]
+    let (dst, src) = {
+        let done = span::blend_565(dst, src.as_chunks::<4>().0);
+        (&mut dst[done..], &src[4 * done..])
+    };
     for (d, p) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
         let a = p[3] as u32;
         if a == 0 {
@@ -899,6 +948,11 @@ fn blit_psm8888_to_rgb565_native(dst: &mut [u16], src: &[u8]) {
 
 #[inline]
 pub(crate) fn blit_psm8888_to_rgb565_words(words_le: &mut [u16], src: &[u8]) {
+    #[cfg(pocket_simd_blend)]
+    let (words_le, src) = {
+        let done = span::blend_565(words_le, src.as_chunks::<4>().0);
+        (&mut words_le[done..], &src[4 * done..])
+    };
     for (d, p) in words_le.iter_mut().zip(src.as_chunks::<4>().0) {
         let a = p[3] as u32;
         if a == 0 {
@@ -916,6 +970,11 @@ pub(crate) fn blit_psm8888_to_rgb565_words(words_le: &mut [u16], src: &[u8]) {
 
 #[inline]
 pub(crate) fn blit_psm8888_to_rgb565_bytes(dst: &mut [u8], src: &[u8]) {
+    #[cfg(pocket_simd_blend)]
+    let (dst, src) = {
+        let done = span::blend_565_bytes(dst, src.as_chunks::<4>().0);
+        (&mut dst[2 * done..], &src[4 * done..])
+    };
     for (d, p) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<4>().0) {
         let a = p[3] as u32;
         if a == 0 {
@@ -1376,6 +1435,11 @@ pub fn blend_rgb565_pixel(pixel: &mut u16, r: u32, g: u32, b: u32, a: u32) {
 
 #[inline]
 pub(crate) fn blend_rgb565_span_native(pixels: &mut [u16], colors: &[u32]) {
+    #[cfg(pocket_simd_blend)]
+    let (pixels, colors) = {
+        let done = span::blend_565(pixels, span::rgba_bytes(colors));
+        (&mut pixels[done..], &colors[done..])
+    };
     if colors.is_empty() {
         return;
     }
@@ -1410,6 +1474,11 @@ pub(crate) fn blend_rgb565_span_native(pixels: &mut [u16], colors: &[u32]) {
 
 #[inline]
 pub(crate) fn blend_rgb565_span_words_le(words_le: &mut [u16], colors: &[u32]) {
+    #[cfg(pocket_simd_blend)]
+    let (words_le, colors) = {
+        let done = span::blend_565(words_le, span::rgba_bytes(colors));
+        (&mut words_le[done..], &colors[done..])
+    };
     if colors.is_empty() {
         return;
     }
@@ -3073,6 +3142,7 @@ fn tri<T: RenderTarget>(target: &mut T, stride: i32, scale: i32, clip: Clip, p: 
             let mut colors = [0u32; SPAN];
             match divider {
                 ExactDivArea::Magic { magic, shift } => {
+                    #[cfg(not(pocket_simd_blend))]
                     let m64 = magic as u64;
                     for py in min_y..max_y {
                         let row = rows.next_row();
@@ -3085,6 +3155,9 @@ fn tri<T: RenderTarget>(target: &mut T, stride: i32, scale: i32, clip: Clip, p: 
                         let mut px = row.x;
                         while px < row.end {
                             let count = ((row.end - px) as usize).min(SPAN);
+                            #[cfg(pocket_simd_blend)]
+                            span::gouraud(&mut colors[..count], &mut num, &numerator_step, magic, shift);
+                            #[cfg(not(pocket_simd_blend))]
                             for color in &mut colors[..count] {
                                 let q0 = (((num[0] as u64 * m64) >> 32) as u32) >> shift;
                                 let q1 = (((num[1] as u64 * m64) >> 32) as u32) >> shift;
@@ -3508,6 +3581,30 @@ enum Packed565<'a> {
 trait Fetch: Copy {
     fn fetch(self, index: usize) -> u32;
 
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    #[inline(always)]
+    fn linear_rgba8_span(
+        self,
+        _row0: usize,
+        _row1: usize,
+        _columns: &[span::LinearColumn],
+        _fy: u32,
+        _colors: &mut [u32],
+    ) -> usize {
+        0
+    }
+
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    #[inline(always)]
+    fn linear_horiz_rgba8_span(
+        self,
+        _row0: usize,
+        _columns: &[span::LinearColumn],
+        _colors: &mut [u32],
+    ) -> usize {
+        0
+    }
+
     #[inline(always)]
     fn packed_565(&self) -> Option<Packed565<'_>> {
         None
@@ -3608,6 +3705,41 @@ impl Fetch for FetchRgba8888Words<'_> {
     fn fetch(self, index: usize) -> u32 {
         u32::from_le(self.0[index])
     }
+
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    #[inline(always)]
+    fn linear_rgba8_span(
+        self,
+        row0: usize,
+        row1: usize,
+        columns: &[span::LinearColumn],
+        fy: u32,
+        colors: &mut [u32],
+    ) -> usize {
+        // SAFETY: row and clamped columns are derived from the texture extent.
+        unsafe {
+            span::linear_rgba8(
+                self.0.as_ptr().cast(), row0, row1, columns.as_ptr(), columns.len(), fy,
+                colors.as_mut_ptr(),
+            )
+        }
+    }
+
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    #[inline(always)]
+    fn linear_horiz_rgba8_span(
+        self,
+        row0: usize,
+        columns: &[span::LinearColumn],
+        colors: &mut [u32],
+    ) -> usize {
+        // SAFETY: row and clamped columns are derived from the texture extent.
+        unsafe {
+            span::linear_horiz_rgba8(
+                self.0.as_ptr().cast(), row0, columns.as_ptr(), columns.len(), colors.as_mut_ptr(),
+            )
+        }
+    }
 }
 
 impl Fetch for FetchRgba8888Bytes<'_> {
@@ -3615,6 +3747,41 @@ impl Fetch for FetchRgba8888Bytes<'_> {
     fn fetch(self, index: usize) -> u32 {
         let o = index * 4;
         u32::from_le_bytes([self.0[o], self.0[o + 1], self.0[o + 2], self.0[o + 3]])
+    }
+
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    #[inline(always)]
+    fn linear_rgba8_span(
+        self,
+        row0: usize,
+        row1: usize,
+        columns: &[span::LinearColumn],
+        fy: u32,
+        colors: &mut [u32],
+    ) -> usize {
+        // SAFETY: row and clamped columns are derived from the texture extent.
+        unsafe {
+            span::linear_rgba8(
+                self.0.as_ptr(), row0, row1, columns.as_ptr(), columns.len(), fy,
+                colors.as_mut_ptr(),
+            )
+        }
+    }
+
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    #[inline(always)]
+    fn linear_horiz_rgba8_span(
+        self,
+        row0: usize,
+        columns: &[span::LinearColumn],
+        colors: &mut [u32],
+    ) -> usize {
+        // SAFETY: row and clamped columns are derived from the texture extent.
+        unsafe {
+            span::linear_horiz_rgba8(
+                self.0.as_ptr(), row0, columns.as_ptr(), columns.len(), colors.as_mut_ptr(),
+            )
+        }
     }
 }
 
@@ -3657,6 +3824,8 @@ fn modulate_color(color: u32, [mr, mg, mb, ma]: [u32; 4]) -> u32 {
 
 #[inline]
 fn modulate_span(colors: &mut [u32], m: [u32; 4]) {
+    #[cfg(pocket_simd_modulate)]
+    let colors = span::modulate_tail(colors, m);
     for color in colors {
         *color = modulate_color(*color, m);
     }
@@ -5769,7 +5938,25 @@ fn tex_quad_nearest_8888_identity<T: RenderTarget>(
         for (index, tx) in columns[..count].iter_mut().enumerate() {
             *tx = ((quad.u(band + index as i32) * twf) as i32).clamp(0, tw_max);
         }
-        if is_unit_step_i32(&columns[..count]) {
+        let contiguous = is_unit_step_i32(&columns[..count]);
+        #[cfg(pocket_simd_blend)]
+        if !contiguous && c.y1 - c.y0 >= 4 {
+            if let Some(plan) = span::Nearest::new(width, &columns[..count]) {
+                let texels = pixels.as_chunks::<4>().0;
+                for py in c.y0..c.y1 {
+                    let ty = ((quad.v(py) * thf) as i32).clamp(0, th_max) as usize;
+                    let row = &texels[ty * width..][..width];
+                    let done = plan.gather(row, &mut colors[..count]);
+                    for (color, &x) in colors[done..count].iter_mut().zip(&columns[done..count]) {
+                        *color = u32::from_le_bytes(row[x as usize]);
+                    }
+                    target.blend_span((py * stride + band) as usize, &colors[..count]);
+                }
+                band += count as i32;
+                continue;
+            }
+        }
+        if contiguous {
             let tx0 = columns[0] as usize;
             for py in c.y0..c.y1 {
                 let ty = ((quad.v(py) * thf) as i32).clamp(0, th_max) as usize;
@@ -5922,23 +6109,16 @@ fn tex_quad_nearest<T: RenderTarget, F: Fetch>(
             }
             if unit_step {
                 let base = row as usize + tx0;
-                if let Some(m) = post_mod {
-                    for (i, color) in colors[..count].iter_mut().enumerate() {
-                        *color = modulate_color(fetch.fetch(base + i), m);
-                    }
-                } else {
-                    for (i, color) in colors[..count].iter_mut().enumerate() {
-                        *color = fetch.fetch(base + i);
-                    }
-                }
-            } else if let Some(m) = post_mod {
-                for (color, &tx) in colors[..count].iter_mut().zip(&columns[..count]) {
-                    *color = modulate_color(fetch.fetch((row + tx) as usize), m);
+                for (i, color) in colors[..count].iter_mut().enumerate() {
+                    *color = fetch.fetch(base + i);
                 }
             } else {
                 for (color, &tx) in colors[..count].iter_mut().zip(&columns[..count]) {
                     *color = fetch.fetch((row + tx) as usize);
                 }
+            }
+            if let Some(m) = post_mod {
+                modulate_span(&mut colors[..count], m);
             }
             target.blend_span(start, &colors[..count]);
         }
@@ -5959,6 +6139,8 @@ fn tex_quad_linear<T: RenderTarget, F: Fetch>(
     let twf = quad.width as f32;
     let thf = quad.height as f32;
     let mut columns = [(0u16, 0u16, 0u16); SPAN];
+    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+    let mut simd_columns = [span::LinearColumn { x0: 0, x1: 0, fx: 0 }; SPAN];
     let mut colors = [0u32; SPAN];
     let mut band = c.x0;
     while band < c.x1 {
@@ -5971,6 +6153,13 @@ fn tex_quad_linear<T: RenderTarget, F: Fetch>(
             let fx = (uf & 255) as u16;
             all_fx_zero &= fx == 0;
             *column = (x0 as u16, (x0 + 1).min(tw_max) as u16, fx);
+            #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+            {
+                let simd_column = &mut simd_columns[index];
+                simd_column.x0 = x0 as u16;
+                simd_column.x1 = (x0 + 1).min(tw_max) as u16;
+                simd_column.fx = fx;
+            }
         }
         for py in c.y0..c.y1 {
             let v = quad.v(py);
@@ -5985,7 +6174,17 @@ fn tex_quad_linear<T: RenderTarget, F: Fetch>(
                         *color = fetch.fetch(row0 + x0 as usize);
                     }
                 } else {
-                    for (color, &(x0, x1, fx)) in colors[..count].iter_mut().zip(&columns[..count])
+                    #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+                    let simd_done = fetch.linear_horiz_rgba8_span(
+                        row0,
+                        &simd_columns[..count],
+                        &mut colors[..count],
+                    );
+                    #[cfg(not(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend)))]
+                    let simd_done = 0;
+                    for (color, &(x0, x1, fx)) in colors[simd_done..count]
+                        .iter_mut()
+                        .zip(&columns[simd_done..count])
                     {
                         *color = lerp_horiz(
                             fetch.fetch(row0 + x0 as usize),
@@ -5996,7 +6195,20 @@ fn tex_quad_linear<T: RenderTarget, F: Fetch>(
                 }
             } else {
                 let row1 = y1 as usize * width;
-                for (color, &(x0, x1, fx)) in colors[..count].iter_mut().zip(&columns[..count]) {
+                #[cfg(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+                let simd_done = fetch.linear_rgba8_span(
+                    row0,
+                    row1,
+                    &simd_columns[..count],
+                    fy,
+                    &mut colors[..count],
+                );
+                #[cfg(not(all(target_arch = "arm", pocket_simd_backend = "armv7a_neon", pocket_simd_blend)))]
+                let simd_done = 0;
+                for (color, &(x0, x1, fx)) in colors[simd_done..count]
+                    .iter_mut()
+                    .zip(&columns[simd_done..count])
+                {
                     let (x0, x1) = (x0 as usize, x1 as usize);
                     *color = lerp_neighbours(
                         fetch.fetch(row0 + x0),
