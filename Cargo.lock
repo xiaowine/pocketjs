@@ -2468,6 +2468,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pocket-t153-bench"
+version = "0.18.0"
+dependencies = [
+ "drm",
+ "libc",
+ "microts",
+ "pocket-drivers",
+ "pocket-raster",
+ "pocket-runtime",
+ "pocket-spec",
+]
+
+[[package]]
 name = "pocket-tex-cache"
 version = "0.18.0"
 dependencies = [

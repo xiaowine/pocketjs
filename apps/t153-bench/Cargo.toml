@@ -1,0 +1,33 @@
+[package]
+name = "pocket-t153-bench"
+edition = "2021"
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+armv7a-neon = ["pocket-raster/armv7a-neon"]
+aot = ["dep:microts", "dep:pocket-runtime"]
+kms = ["dep:drm", "dep:libc"]
+
+[dependencies]
+pocket-drivers = { workspace = true, default-features = true }
+pocket-raster = { workspace = true, default-features = true }
+pocket-spec = { workspace = true, default-features = true }
+pocket-runtime = { workspace = true, default-features = true, optional = true }
+microts = { workspace = true, features = ["runtime"], optional = true }
+drm = { version = "0.14.1", default-features = false, optional = true }
+libc = { version = "0.2.191", optional = true }
+
+[[bin]]
+name = "t153-matrix"
+path = "src/matrix.rs"
+
+[[bin]]
+name = "t153-scenes"
+path = "src/scenes.rs"
+
+[[bin]]
+name = "t153-aot"
+path = "src/aot.rs"
+required-features = ["aot"]

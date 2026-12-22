@@ -21,6 +21,7 @@ members = [
     "platforms/vita/system",
 
     "apps/solid-aot-lab",
+    "apps/t153-bench",
     "apps/vue-sfc-lab",
     "gfx/gles/pocket-gles",
     "gfx/gles/pocket-gles1",

@@ -1,0 +1,17 @@
+{
+  "format": "pocket-host/2",
+  "id": "t153-mipi-1080p-2x",
+  "platform": "linux",
+  "form": "embedded",
+  "cadences": [60],
+  "display": {
+    "logicalViewports": [[540, 960]],
+    "presentations": ["native"],
+    "rasterDensity": 2,
+    "animation": "composited"
+  },
+  "panel": {
+    "primary": [1080, 1920]
+  },
+  "capabilities": ["input.buttons", "text.glyphs.baked"]
+}
