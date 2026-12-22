@@ -7,6 +7,35 @@
 
 use core::arch::naked_asm;
 
+// d4/d5 hold low/high bytes. Replicate the high bits of each field to
+// expand to eight bits. d0/d1/d2 are B/G/R for RGB565; d6 is 0xf8.
+macro_rules! unpack_565 {
+    () => {
+        "
+        vshr.u8  d1, d4, #5
+        vshl.i8  d0, d4, #3
+        vand     d2, d5, d6
+        vsli.8   d1, d5, #3
+        vsri.8   d0, d0, #5
+        vsri.8   d2, d2, #5
+        vshl.i8  d1, d1, #2
+        vsri.8   d1, d1, #6"
+    };
+}
+
+// Pack R/G/B in d0/d1/d2 into the low/high bytes in d4/d5.
+macro_rules! pack_565 {
+    () => {
+        "
+        vshr.u8   d4, d2, #3
+        vshr.u8   d5, d1, #5
+        vshr.u8   d1, d1, #2
+        vsli.8    d4, d1, #5
+        vand      d0, d0, d6
+        vorr      d5, d5, d0"
+    };
+}
+
 // r0 = destination, r1 = little-endian source, r2 = blocks, r3 = swap low/high fields.
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn expand_565(
@@ -21,15 +50,9 @@ pub(super) unsafe extern "C" fn expand_565(
         vmov.i8  d3, #255
     2:
         vld2.8   {d4-d5}, [r1]!
-        vshr.u8  d1, d4, #5
-        vshl.i8  d0, d4, #3
-        vand     d2, d5, d6
-        vsli.8   d1, d5, #3
-        vsri.8   d0, d0, #5
-        vsri.8   d2, d2, #5
-        vshl.i8  d1, d1, #2
-        cmp      r3, #0
-        vsri.8   d1, d1, #6
+        cmp      r3, #0",
+        unpack_565!(),
+        "
         beq      3f
         vswp     d0, d2
     3:
@@ -240,6 +263,44 @@ macro_rules! blend {
 blend!(blend_rgba, "");
 blend!(blend_argb, "vswp d0, d2");
 
+// r0 = little-endian RGB565 destination, r1 = blocks, r2 = packed RGBA.
+// Broadcast source * alpha + 128 once per row. The destination channels
+// arrive in B/G/R order, so accumulate d2 into red and d0 into blue.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn fill_565(dst: *mut u8, blocks: usize, color: u32) {
+    naked_asm!(
+        "
+        vdup.32   d4, r2
+        vdup.8    d3, d4[3]
+        vmov.i16  q15, #128
+        vmull.u8  q14, d4, d3
+        vmvn      d7, d3
+        vmov.i8   d6, #0xf8
+        vadd.i16  q14, q14, q15
+        vdup.16   q8, d28[0]
+        vdup.16   q9, d28[1]
+        vdup.16   q10, d28[2]
+    2:
+        vld2.8    {d4-d5}, [r0]
+        vmov      q11, q8
+        vmov      q12, q9
+        vmov      q13, q10",
+        unpack_565!(),
+        "
+        vmlal.u8  q11, d2, d7
+        vmlal.u8  q13, d0, d7
+        vmlal.u8  q12, d1, d7",
+        narrow_rgb!(),
+        pack_565!(),
+        "
+        subs      r1, r1, #1
+        vst2.8    {d4-d5}, [r0]!
+        bne       2b
+        bx        lr",
+        options(raw)
+    );
+}
+
 // r0 = little-endian RGB565 destination, r1 = packed RGBA source, r2 = blocks.
 // All loads and stores use byte alignment.
 #[unsafe(naked)]
@@ -280,13 +341,9 @@ pub(super) unsafe extern "C" fn blend_565(dst: *mut u8, src: *const u8, blocks: 
         vadd.i16  q13, q13, q15",
         narrow_rgb!(),
         "
-    4:
-        vshr.u8   d4, d2, #3
-        vshr.u8   d5, d1, #5
-        vshr.u8   d1, d1, #2
-        vsli.8    d4, d1, #5
-        vand      d0, d0, d6
-        vorr      d5, d5, d0
+    4:",
+        pack_565!(),
+        "
         vst2.8    {d4-d5}, [r0]
     5:
         add       r0, r0, #16

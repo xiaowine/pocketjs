@@ -11,15 +11,23 @@ target architecture, endianness, and `neon` target feature (including
 
 Accelerated operations:
 
-- Translucent fills (`MIN_FILL = 8` pixels)
+- Translucent fills (8-pixel blocks)
 - RGBA8888 and ARGB8888 blending (8-pixel blocks)
 - A8 coverage blending (8-pixel blocks)
 - Color and alpha modulation in place or from contiguous RGBA8 texels (`MIN_MODULATE = 16` pixels)
-- RGB565/BGR565 expansion (8-pixel blocks) and RGBA8-over-RGB565 blending (`MIN_BLEND_565 = 16` pixels)
+- RGB565/BGR565 expansion, translucent constant-color RGB565 fills and
+  RGBA8-over-RGB565 blending (8-pixel blocks)
 - Banded nearest-neighbor RGBA8 table gather
 - Two-pixel RGBA8 horizontal and bilinear quad sampling
 - Bilinear RGBA8 triangle sampling in four-pixel groups, including rotated textures
 - Exact-magic Gouraud triangle spans with fused RGBA8888 and ARGB8888 blending
+
+For translucent constant-color RGB565 fills, the portable path builds a lookup
+table at 192 pixels and shares it across the clipped rectangle. ARMv7-A NEON
+prefers direct blending when the clipped width spans at least two complete
+blocks (16 pixels). Narrower rectangles keep the portable lookup table policy.
+Without a table, one complete block (8 pixels) is enough for NEON and the
+portable loop handles the tail.
 
 Clipping, palette lookup and the direct RGB565 triangle writer remain portable.
 Nearest RGBA8 gather requires at least four rows and 16 pixels per band. Each

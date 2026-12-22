@@ -17,7 +17,7 @@ mod timing;
 #[cfg(pocket_simd_backend = "armv7a_neon")]
 use armv7a_neon as backend;
 #[cfg(pocket_simd_blend)]
-pub(super) use backend::Nearest;
+pub(super) use backend::{prefer_fill_565, Nearest};
 
 #[cfg(pocket_simd_linear)]
 pub(super) use backend::linear;
@@ -29,8 +29,6 @@ pub(super) struct LinearColumn {
     pub x1: u16,
     pub fx: u16,
 }
-#[cfg(pocket_simd_fill)]
-pub(super) const MIN_FILL: usize = backend::MIN_FILL;
 #[cfg(pocket_simd_modulate)]
 pub(super) const MIN_MODULATE: usize = backend::MIN_MODULATE;
 
@@ -47,12 +45,28 @@ pub(super) fn expand_565<'d, 's>(
 
 #[cfg(pocket_simd_blend)]
 #[inline]
-pub(super) fn blend_565(dst: &mut [u16], src: &[[u8; 4]]) -> usize {
-    // SAFETY: little-endian backend invariant is enforced by build.rs;
-    // The byte view requires less alignment than the original u16 slice.
+fn rgb565_bytes(dst: &mut [u16]) -> &mut [u8] {
     const { assert!(cfg!(target_endian = "little")) };
-    let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len() * 2) };
-    backend::blend_565(bytes, src)
+    // SAFETY: The byte view covers the same exclusive slice with weaker alignment.
+    unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len() * 2) }
+}
+
+#[cfg(pocket_simd_blend)]
+#[inline]
+pub(super) fn fill_565(dst: &mut [u16], color: [u8; 4]) -> usize {
+    backend::fill_565(rgb565_bytes(dst), color)
+}
+
+#[cfg(pocket_simd_blend)]
+#[inline]
+pub(super) fn fill_565_bytes(dst: &mut [u8], color: [u8; 4]) -> usize {
+    backend::fill_565(dst, color)
+}
+
+#[cfg(pocket_simd_blend)]
+#[inline]
+pub(super) fn blend_565(dst: &mut [u16], src: &[[u8; 4]]) -> usize {
+    backend::blend_565(rgb565_bytes(dst), src)
 }
 
 #[cfg(pocket_simd_blend)]
@@ -93,16 +107,10 @@ pub(super) fn gouraud_blend<const ARGB: bool>(
     )
 }
 
-/// The caller has already handled transparent and opaque fills. Pass the
-/// colour in destination order so both formats share one long-row kernel.
 #[cfg(pocket_simd_fill)]
-#[inline(never)]
-pub(super) fn fill(dst: &mut [u8], color: [u8; 4]) {
-    let done = backend::fill(dst.as_chunks_mut::<4>().0, color);
-    if done * 4 != dst.len() {
-        let [r, g, b, a] = color.map(u32::from);
-        super::blend_rgba_fill_portable::<false>(&mut dst[done * 4..], r, g, b, a);
-    }
+#[inline]
+pub(super) fn fill_prefix(dst: &mut [u8], color: [u8; 4]) -> usize {
+    backend::fill(dst.as_chunks_mut::<4>().0, color)
 }
 
 #[cfg(pocket_simd_blend)]

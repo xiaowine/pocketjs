@@ -549,6 +549,169 @@ fn expand_565_matches_scalar_for_all_values() {
 }
 
 #[test]
+fn constant_rgb565_fills_match_scalar_at_every_alpha() {
+    let base: [u16; 202] = core::array::from_fn(|i| (i as u16).wrapping_mul(0x1f3d) ^ 0x5aa5);
+    for a in 0..=255 {
+        let (r, g, b) = (255 - a, (a * 73) & 255, a);
+        for len in (0..=17).chain([31, 32, 33, 63, 64, 65, 191, 192, 193]) {
+            let start = 1 + a as usize % 8;
+            let range = start..start + len;
+            let mut expected = base;
+            for px in &mut expected[range.clone()] {
+                crate::blend_rgb565_pixel(px, r, g, b, a);
+            }
+            let mut native = base;
+            crate::blend_rgb565_fill_native(&mut native[range.clone()], r, g, b, a);
+            assert_eq!(native, expected, "native a={a} len={len}");
+            let mut words = base.map(u16::to_le);
+            crate::blend_rgb565_fill_words_le(&mut words[range.clone()], r, g, b, a);
+            assert_eq!(words, expected.map(u16::to_le), "LE a={a} len={len}");
+
+            let coverage = &[255; 193][..len];
+            native = base;
+            crate::Rgb565Target {
+                pixels: &mut native,
+            }
+            .blend_fill(start, len, r, g, b, a);
+            assert_eq!(native, expected, "fill a={a} len={len}");
+            native = base;
+            crate::blend_coverage_rgb565_native(&mut native[range.clone()], coverage, r, g, b, a);
+            assert_eq!(native, expected, "coverage a={a} len={len}");
+            words = base.map(u16::to_le);
+            crate::blend_coverage_rgb565_words(&mut words[range], coverage, r, g, b, a);
+            assert_eq!(
+                words,
+                expected.map(u16::to_le),
+                "LE coverage a={a} len={len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn clipped_rgb565_rectangles_match_pixel_blending() {
+    // Equal areas can have very different numbers of complete blocks per row.
+    for (width, height) in [
+        (7, 28),
+        (8, 24),
+        (9, 22),
+        (15, 13),
+        (16, 12),
+        (17, 12),
+        (23, 9),
+        (191, 1),
+        (192, 1),
+        (193, 1),
+    ] {
+        let stride = width + 5;
+        let clip = Clip {
+            x0: 2,
+            y0: 1,
+            x1: (width + 2) as i32,
+            y1: (height + 1) as i32,
+        };
+        let base: Vec<u16> = (0..stride * (height + 2))
+            .map(|i| (i as u16).wrapping_mul(0x1f3d))
+            .collect();
+        for a in [0, 1, 127, 254, 255] {
+            let mut expected = base.clone();
+            for row in expected.chunks_exact_mut(stride).skip(1).take(height) {
+                for px in &mut row[2..2 + width] {
+                    crate::blend_rgb565_pixel(px, 239, 17, 61, a);
+                }
+            }
+            let color = 0x003d11ef | (a << 24);
+            let mut actual = base.clone();
+            crate::fill_rect(
+                &mut crate::Rgb565Target {
+                    pixels: &mut actual,
+                },
+                stride as i32,
+                clip,
+                color,
+            );
+            assert_eq!(actual, expected, "native {width}x{height} a={a}");
+
+            let mut compact = base.clone();
+            let mut window = crate::Rgb565WindowTarget {
+                pixels: &mut compact,
+                full_stride: stride + 7,
+                full_pixel_len: (stride + 7) * (height + 5),
+                origin_x: 3,
+                origin_y: 2,
+                width: stride,
+                height: height + 2,
+            };
+            let shifted = Clip {
+                x0: clip.x0 + 3,
+                y0: clip.y0 + 2,
+                x1: clip.x1 + 3,
+                y1: clip.y1 + 2,
+            };
+            crate::fill_rect(&mut window, (stride + 7) as i32, shifted, color);
+            assert_eq!(compact, expected, "window {width}x{height} a={a}");
+        }
+    }
+}
+
+#[test]
+fn constant_rgb565_fills_preserve_unaligned_row_padding() {
+    use pocket_drivers::{PixelFormat, Rect, Surface};
+
+    let image = SizedImage {
+        pixels: &[],
+        w: 96,
+        h: 96,
+        linear: false,
+    };
+    // Clip the same full-screen fills to narrow and wide, odd-stride surfaces.
+    let words = [
+        draw_op::RECT,
+        0,
+        96 | (96 << 16),
+        0xff27_91c3,
+        draw_op::RECT,
+        0,
+        96 | (96 << 16),
+        0x7fee_4011,
+    ];
+    for (width, height) in [7usize, 8, 9, 15, 16, 17, 63, 64, 65, 95, 96, 97]
+        .map(|width| (width, 2))
+        .into_iter()
+        .chain([
+            (8, 24),
+            (15, 13),
+            (16, 12),
+            (17, 12),
+            (191, 1),
+            (192, 1),
+            (193, 1),
+        ])
+    {
+        let stride = width * 2 + 3;
+        let mut actual = vec![0xa5; 1 + height * stride];
+        let mut expected = actual.clone();
+        let mut surface = Surface::new(
+            &mut actual[1..],
+            Rect::new(3, 1, width as u32, height as u32),
+            stride,
+            PixelFormat::Rgb565,
+        )
+        .unwrap();
+        crate::render_surface(&image, &words, &mut surface, 3).unwrap();
+        let mut px = crate::pack_rgb565(0xc3, 0x91, 0x27);
+        crate::blend_rgb565_pixel(&mut px, 0x11, 0x40, 0xee, 0x7f);
+        for row in expected[1..].chunks_exact_mut(stride) {
+            row[..width * 2]
+                .as_chunks_mut::<2>()
+                .0
+                .fill(px.to_le_bytes());
+        }
+        assert_eq!(actual, expected, "width={width}");
+    }
+}
+
+#[test]
 fn blend_565_matches_scalar_oracle() {
     let alphas = [0u8, 1, 127, 128, 254, 255];
     let colors: Vec<u32> = (0..65u32)
@@ -580,8 +743,15 @@ fn blend_565_matches_scalar_oracle() {
             ])
         })
         .collect();
+    check_rgb565_spans(&colors);
+    // Start in the mixed-alpha block so short rows and the first vector
+    // both exercise the full blend, including a non-opaque tail.
+    check_rgb565_spans(&colors[16..]);
+}
+
+fn check_rgb565_spans(colors: &[u32]) {
     let src_bytes: Vec<u8> = colors.iter().flat_map(|c| c.to_le_bytes()).collect();
-    for &len in &[0usize, 1, 7, 8, 15, 16, 17, 24, 31, 32, 33, 65] {
+    for len in (0..=17).chain([24, 31, 32, 33, colors.len()]) {
         let base_u16: Vec<u16> = (0..len)
             .map(|i| (i as u16).wrapping_mul(0x1f3d) ^ 0x5aa5)
             .collect();

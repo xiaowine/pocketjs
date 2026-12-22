@@ -250,14 +250,22 @@ pub(crate) fn blend_rgba_fill_span<const ARGB: bool>(
         return;
     }
     #[cfg(pocket_simd_fill)]
-    if span.len() >= 4 * span::MIN_FILL {
+    {
         let mut color = pixel_bytes::<ARGB>(r, g, b);
         color[3] = a as u8;
-        return span::fill(span, color);
+        let done = span::fill_prefix(span, color);
+        // A clipped row can start at any byte. Use the same packed arithmetic
+        // for the whole short row or the final partial block.
+        for pixel in span[done * 4..].as_chunks_mut::<4>().0 {
+            let dst = u32::from_ne_bytes(*pixel);
+            *pixel = swar_blend_rgba_le::<ARGB>(dst, r, g, b, a).to_ne_bytes();
+        }
     }
+    #[cfg(not(pocket_simd_fill))]
     blend_rgba_fill_portable::<ARGB>(span, r, g, b, a);
 }
 
+#[cfg(any(test, not(pocket_simd_fill)))]
 #[inline]
 fn blend_rgba_fill_portable<const ARGB: bool>(span: &mut [u8], r: u32, g: u32, b: u32, a: u32) {
     if let Some(words) = aligned_words_mut::<u32>(span) {
@@ -537,7 +545,17 @@ pub(crate) fn blend_rgb565_lut_bytes(span: &mut [u8], lut: &Rgb565BlendLut) {
     }
 }
 
-pub(crate) const RGB565_LUT_MIN_PIXELS: usize = 192;
+const RGB565_LUT_MIN_PIXELS: usize = 192;
+
+// A LUT is shared across the clipped rectangle, but SIMD restarts on each row.
+#[inline]
+fn use_rgb565_lut(row_pixels: usize, rows: usize) -> bool {
+    #[cfg(pocket_simd_blend)]
+    if span::prefer_fill_565(row_pixels) {
+        return false;
+    }
+    row_pixels * rows >= RGB565_LUT_MIN_PIXELS
+}
 
 #[inline]
 pub(crate) fn blend_rgb565_fill_native(
@@ -547,6 +565,11 @@ pub(crate) fn blend_rgb565_fill_native(
     b: u32,
     a: u32,
 ) {
+    #[cfg(pocket_simd_blend)]
+    let pixels = {
+        let done = span::fill_565(pixels, [r as u8, g as u8, b as u8, a as u8]);
+        &mut pixels[done..]
+    };
     let ia = 255 - a;
     let sr_a = r * a + 128;
     let sg_a = g * a + 128;
@@ -571,6 +594,11 @@ pub(crate) fn blend_rgb565_fill_words_le(
     b: u32,
     a: u32,
 ) {
+    #[cfg(pocket_simd_blend)]
+    let words_le = {
+        let done = span::fill_565(words_le, [r as u8, g as u8, b as u8, a as u8]);
+        &mut words_le[done..]
+    };
     let ia = 255 - a;
     let sr_a = r * a + 128;
     let sg_a = g * a + 128;
@@ -608,7 +636,7 @@ pub(crate) fn blend_coverage_rgb565_native(
     if and_c == 255 {
         if a >= 255 {
             pixels.fill(pack_rgb565(r, g, b));
-        } else if pixels.len() >= RGB565_LUT_MIN_PIXELS {
+        } else if use_rgb565_lut(pixels.len(), 1) {
             let lut = Rgb565BlendLut::new(r, g, b, a);
             blend_rgb565_lut_native(pixels, &lut);
         } else {
@@ -676,7 +704,7 @@ pub(crate) fn blend_coverage_rgb565_words(
     if and_c == 255 {
         if a >= 255 {
             words_le.fill(pack_rgb565(r, g, b).to_le());
-        } else if words_le.len() >= RGB565_LUT_MIN_PIXELS {
+        } else if use_rgb565_lut(words_le.len(), 1) {
             let lut = Rgb565BlendLut::new(r, g, b, a);
             blend_rgb565_lut_words(words_le, &lut);
         } else {
@@ -1485,45 +1513,44 @@ pub(crate) fn blend_rgb565_span_native(pixels: &mut [u16], colors: &[u32]) {
         let done = span::blend_565(pixels, span::rgba_bytes(colors));
         (&mut pixels[done..], &colors[done..])
     };
-    if colors.is_empty() {
-        return;
-    }
-    let mut or_c = 0u32;
-    let mut and_c = u32::MAX;
-    for &c in colors {
-        or_c |= c;
-        and_c &= c;
-    }
-    if (or_c >> 24) == 0 {
-        return;
-    }
-    if (and_c >> 24) == 255 {
-        for (pixel, &color) in pixels.iter_mut().zip(colors) {
-            *pixel = pack_rgb565_abgr(color);
+    // Only the portable path has a full span left to classify. A SIMD tail
+    // is shorter than one block and needs just the pixel loop below.
+    #[cfg(not(pocket_simd_blend))]
+    {
+        if colors.is_empty() {
+            return;
         }
-        return;
+        let mut or_c = 0u32;
+        let mut and_c = u32::MAX;
+        for &c in colors {
+            or_c |= c;
+            and_c &= c;
+        }
+        if (or_c >> 24) == 0 {
+            return;
+        }
+        if (and_c >> 24) == 255 {
+            for (pixel, &color) in pixels.iter_mut().zip(colors) {
+                *pixel = pack_rgb565_abgr(color);
+            }
+            return;
+        }
     }
     for (pixel, &color) in pixels.iter_mut().zip(colors) {
-        let a = color >> 24;
-        if a == 0 {
-            continue;
-        }
-        if a >= 255 {
-            *pixel = pack_rgb565_abgr(color);
-        } else {
-            let (r, g, b, _) = channels(color);
-            *pixel = blend_rgb565_branchless(*pixel, r, g, b, a);
-        }
+        let (r, g, b, a) = channels(color);
+        blend_rgb565_pixel(pixel, r, g, b, a);
     }
 }
 
+#[cfg(target_endian = "little")]
 #[inline]
 pub(crate) fn blend_rgb565_span_words_le(words_le: &mut [u16], colors: &[u32]) {
-    #[cfg(pocket_simd_blend)]
-    let (words_le, colors) = {
-        let done = span::blend_565(words_le, span::rgba_bytes(colors));
-        (&mut words_le[done..], &colors[done..])
-    };
+    blend_rgb565_span_native(words_le, colors);
+}
+
+#[cfg(target_endian = "big")]
+#[inline]
+pub(crate) fn blend_rgb565_span_words_le(words_le: &mut [u16], colors: &[u32]) {
     if colors.is_empty() {
         return;
     }
@@ -1597,7 +1624,13 @@ impl RenderTarget for Rgb565Target<'_> {
         if row_pixels == 0 || rows == 0 || a == 0 {
             return;
         }
-        if row_pixels * rows >= RGB565_LUT_MIN_PIXELS {
+        // A single span needs no per-rectangle loop or shared LUT setup.
+        #[cfg(pocket_simd_blend)]
+        if rows == 1 {
+            self.blend_fill((c.y0 * stride + c.x0) as usize, row_pixels, r, g, b, a);
+            return;
+        }
+        if use_rgb565_lut(row_pixels, rows) {
             let lut = Rgb565BlendLut::new(r, g, b, a);
             for y in c.y0..c.y1 {
                 let start = (y * stride + c.x0) as usize;
@@ -1620,7 +1653,7 @@ impl RenderTarget for Rgb565Target<'_> {
             self.fill_opaque(start, len, r, g, b);
             return;
         }
-        if len >= RGB565_LUT_MIN_PIXELS {
+        if use_rgb565_lut(len, 1) {
             let lut = Rgb565BlendLut::new(r, g, b, a);
             blend_rgb565_lut_native(&mut self.pixels[start..start + len], &lut);
         } else {
@@ -1796,7 +1829,12 @@ impl RenderTarget for Rgb565WindowTarget<'_> {
         if row_pixels == 0 || rows == 0 || a == 0 {
             return;
         }
-        if row_pixels * rows >= RGB565_LUT_MIN_PIXELS {
+        #[cfg(pocket_simd_blend)]
+        if rows == 1 {
+            self.blend_fill((c.y0 * stride + c.x0) as usize, row_pixels, r, g, b, a);
+            return;
+        }
+        if use_rgb565_lut(row_pixels, rows) {
             let lut = Rgb565BlendLut::new(r, g, b, a);
             for y in c.y0..c.y1 {
                 let local = self.span_offset((y * stride + c.x0) as usize, row_pixels);
@@ -1820,7 +1858,7 @@ impl RenderTarget for Rgb565WindowTarget<'_> {
             return;
         }
         let local = self.span_offset(start, len);
-        if len >= RGB565_LUT_MIN_PIXELS {
+        if use_rgb565_lut(len, 1) {
             let lut = Rgb565BlendLut::new(r, g, b, a);
             blend_rgb565_lut_native(&mut self.pixels[local..local + len], &lut);
         } else {

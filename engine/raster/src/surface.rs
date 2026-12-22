@@ -8,16 +8,18 @@ use pocket_drivers::{
 use pocket_render::{word_len, Operation};
 use pocket_spec::{draw_op, tex_format};
 
+#[cfg(not(pocket_simd_blend))]
+use super::blend_rgb565_fill_words_le;
 use super::scene::{band_range_mask, run_region, run_strip, SceneIndex, StripDraw, STRIP_ROWS};
 use super::{
     aligned_words, aligned_words_mut, bgr565_to_rgb565, blend_coverage_rgba_span,
-    blend_coverage_rgb565_bytes, blend_coverage_rgb565_words, blend_rgb565_fill_words_le,
-    blend_rgb565_lut_bytes, blend_rgb565_lut_words, blend_rgb565_pixel, blend_rgb565_span_words_le,
-    blend_rgba_fill_span, blend_rgba_span_colors, blit_psm5650_to_rgba_span,
+    blend_coverage_rgb565_bytes, blend_coverage_rgb565_words, blend_rgb565_lut_bytes,
+    blend_rgb565_lut_words, blend_rgb565_pixel, blend_rgb565_span_words_le, blend_rgba_fill_span,
+    blend_rgba_span_colors, blit_psm5650_to_rgba_span,
     blit_psm8888_to_rgb565_bytes, blit_psm8888_to_rgb565_words, blit_psm8888_to_rgba_span,
     blit_rgb565_to_rgba_span, channels, fill_opaque_rgb565_bytes, fill_opaque_span, pack_rgb565,
-    render_record, render_rect_batch, Clip, RenderTarget, Rgb565BlendLut, Rgb565Target,
-    RgbaTarget, MAX_RENDER_SCALE, RGB565_LUT_MIN_PIXELS,
+    render_record, render_rect_batch, use_rgb565_lut, Clip, RenderTarget, Rgb565BlendLut,
+    Rgb565Target, RgbaTarget, MAX_RENDER_SCALE,
 };
 #[cfg(test)]
 use super::{clear_black_rect, render_scaled_clipped};
@@ -1104,6 +1106,33 @@ fn blend_rgb565_bytes(pixel: &mut [u8; 2], r: u32, g: u32, b: u32, a: u32) {
     *pixel = value.to_le_bytes();
 }
 
+#[inline]
+fn fill_rgb565_row(span: &mut [u8], lut: Option<&Rgb565BlendLut>, r: u32, g: u32, b: u32, a: u32) {
+    if let Some(lut) = lut {
+        if let Some(words) = aligned_words_mut::<u16>(span) {
+            blend_rgb565_lut_words(words, lut);
+        } else {
+            blend_rgb565_lut_bytes(span, lut);
+        }
+        return;
+    }
+    #[cfg(not(pocket_simd_blend))]
+    if let Some(words) = aligned_words_mut::<u16>(span) {
+        blend_rgb565_fill_words_le(words, r, g, b, a);
+        return;
+    }
+    // Byte-aligned loads also cover rows starting at odd addresses.
+    #[cfg(pocket_simd_blend)]
+    let span = {
+        let color = [r as u8, g as u8, b as u8, a as u8];
+        let done = super::span::fill_565_bytes(span, color);
+        &mut span[2 * done..]
+    };
+    for pixel in span.as_chunks_mut::<2>().0 {
+        blend_rgb565_bytes(pixel, r, g, b, a);
+    }
+}
+
 impl RenderTarget for SurfaceTarget<'_> {
     fn pixel_len(&self) -> usize {
         self.geometry.width as usize * self.geometry.height as usize
@@ -1181,17 +1210,13 @@ impl RenderTarget for SurfaceTarget<'_> {
         if row_pixels == 0 || rows == 0 || a == 0 {
             return;
         }
-        if self.format == PixelFormat::Rgb565 && row_pixels * rows >= RGB565_LUT_MIN_PIXELS {
-            let lut = Rgb565BlendLut::new(r, g, b, a);
+        if self.format == PixelFormat::Rgb565 {
+            let lut = use_rgb565_lut(row_pixels, rows).then(|| Rgb565BlendLut::new(r, g, b, a));
             for y in c.y0..c.y1 {
                 let start = (y * stride + c.x0) as usize;
                 let local = self.local_offset(start, row_pixels);
                 let span = &mut self.pixels[local..local + row_pixels * 2];
-                if let Some(words) = aligned_words_mut::<u16>(span) {
-                    blend_rgb565_lut_words(words, &lut);
-                } else {
-                    blend_rgb565_lut_bytes(span, &lut);
-                }
+                fill_rgb565_row(span, lut.as_ref(), r, g, b, a);
             }
             return;
         }
@@ -1212,20 +1237,8 @@ impl RenderTarget for SurfaceTarget<'_> {
         let span = &mut self.pixels[local..local + len * self.bytes_per_pixel];
         match self.format {
             PixelFormat::Rgb565 => {
-                if len >= RGB565_LUT_MIN_PIXELS {
-                    let lut = Rgb565BlendLut::new(r, g, b, a);
-                    if let Some(words) = aligned_words_mut::<u16>(span) {
-                        blend_rgb565_lut_words(words, &lut);
-                    } else {
-                        blend_rgb565_lut_bytes(span, &lut);
-                    }
-                } else if let Some(words) = aligned_words_mut::<u16>(span) {
-                    blend_rgb565_fill_words_le(words, r, g, b, a);
-                } else {
-                    for pixel in span.as_chunks_mut::<2>().0.iter_mut() {
-                        blend_rgb565_bytes(pixel, r, g, b, a);
-                    }
-                }
+                let lut = use_rgb565_lut(len, 1).then(|| Rgb565BlendLut::new(r, g, b, a));
+                fill_rgb565_row(span, lut.as_ref(), r, g, b, a);
             }
             PixelFormat::Rgba8888 => blend_rgba_fill_span::<false>(span, r, g, b, a),
             PixelFormat::Argb8888 => blend_rgba_fill_span::<true>(span, r, g, b, a),

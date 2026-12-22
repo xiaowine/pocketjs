@@ -8,15 +8,14 @@ pub(crate) use nearest::Nearest;
 pub(crate) mod linear;
 
 const LANES: usize = 8;
-pub(super) const MIN_FILL: usize = LANES;
-const MIN_BLEND_565: usize = 2 * LANES;
 pub(super) const MIN_MODULATE: usize = 2 * LANES;
+
 #[inline]
 pub(super) fn fill(pixels: &mut [[u8; 4]], color: [u8; 4]) -> usize {
-    if pixels.len() < MIN_FILL {
+    let blocks = pixels.len() / LANES;
+    if blocks == 0 {
         return 0;
     }
-    let blocks = pixels.len() / LANES;
     // SAFETY: NEON is enabled and each complete block reads and writes
     // exactly 32 bytes of the exclusively borrowed destination, byte aligned.
     unsafe {
@@ -106,13 +105,32 @@ pub(super) fn expand_565(dst: &mut [u8], src: &[u8], swap: bool) -> usize {
     blocks * LANES
 }
 
+// Two full blocks amortize row setup even with a scalar tail. A single
+// block can still accelerate a short row when no shared LUT is selected.
+#[inline]
+pub(crate) fn prefer_fill_565(row_pixels: usize) -> bool {
+    row_pixels >= 2 * LANES
+}
+
+#[inline]
+pub(super) fn fill_565(dst: &mut [u8], color: [u8; 4]) -> usize {
+    let blocks = dst.len() / (2 * LANES);
+    if blocks == 0 {
+        return 0;
+    }
+    // SAFETY: Each block reads and writes 16 bytes inside the exclusively
+    // borrowed little-endian destination. No alignment beyond u8 is required.
+    unsafe { kernels::fill_565(dst.as_mut_ptr(), blocks, u32::from_le_bytes(color)) };
+    blocks * LANES
+}
+
 #[inline]
 pub(super) fn blend_565(dst: &mut [u8], src: &[[u8; 4]]) -> usize {
     let len = (dst.len() / 2).min(src.len());
-    if len < MIN_BLEND_565 {
+    let blocks = len / LANES;
+    if blocks == 0 {
         return 0;
     }
-    let blocks = len / LANES;
     // SAFETY: Each block reads 32 source bytes and accesses 16 disjoint
     // little-endian RGB565 destination bytes, with byte alignment.
     unsafe { kernels::blend_565(dst.as_mut_ptr(), src.as_ptr().cast(), blocks) };
@@ -257,6 +275,7 @@ mod tests {
         let mut dst565 = [0x3cu8; 66];
         assert_eq!(expand_565(pixels.as_flattened_mut(), &src16, false), done);
         assert_eq!(blend_565(&mut dst565, &src), done);
+        assert_eq!(fill_565(&mut dst565, [6, 5, 4, 127]), done);
         assert_eq!(dst565[done * 2], 0x3c);
         assert_eq!(dst565[done * 2 + 1], 0x3c);
         assert_eq!(pixels[done], [1, 2, 3, 4]);
