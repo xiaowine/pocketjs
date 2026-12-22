@@ -105,6 +105,11 @@ pub(super) fn expand_565(dst: &mut [u8], src: &[u8], swap: bool) -> usize {
     blocks * LANES
 }
 
+#[inline]
+pub(crate) fn can_fill_565(row_pixels: usize) -> bool {
+    row_pixels >= LANES
+}
+
 // Two full blocks amortize row setup even with a scalar tail. A single
 // block can still accelerate a short row when no shared LUT is selected.
 #[inline]

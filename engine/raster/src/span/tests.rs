@@ -592,6 +592,15 @@ fn constant_rgb565_fills_match_scalar_at_every_alpha() {
 fn clipped_rgb565_rectangles_match_pixel_blending() {
     // Equal areas can have very different numbers of complete blocks per row.
     for (width, height) in [
+        (1, 191),
+        (1, 192),
+        (1, 193),
+        (2, 95),
+        (3, 63),
+        (4, 47),
+        (5, 38),
+        (6, 31),
+        (7, 27),
         (7, 28),
         (8, 24),
         (9, 22),
@@ -679,6 +688,16 @@ fn constant_rgb565_fills_preserve_unaligned_row_padding() {
         .map(|width| (width, 2))
         .into_iter()
         .chain([
+            (1, 191),
+            (1, 192),
+            (1, 193),
+            (2, 95),
+            (3, 63),
+            (4, 47),
+            (5, 38),
+            (6, 31),
+            (7, 27),
+            (7, 28),
             (8, 24),
             (15, 13),
             (16, 12),

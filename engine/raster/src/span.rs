@@ -17,7 +17,7 @@ mod timing;
 #[cfg(pocket_simd_backend = "armv7a_neon")]
 use armv7a_neon as backend;
 #[cfg(pocket_simd_blend)]
-pub(super) use backend::{prefer_fill_565, Nearest};
+pub(super) use backend::{can_fill_565, prefer_fill_565, Nearest};
 
 #[cfg(pocket_simd_linear)]
 pub(super) use backend::linear;

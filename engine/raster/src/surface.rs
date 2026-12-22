@@ -1107,15 +1107,16 @@ fn blend_rgb565_bytes(pixel: &mut [u8; 2], r: u32, g: u32, b: u32, a: u32) {
 }
 
 #[inline]
-fn fill_rgb565_row(span: &mut [u8], lut: Option<&Rgb565BlendLut>, r: u32, g: u32, b: u32, a: u32) {
-    if let Some(lut) = lut {
-        if let Some(words) = aligned_words_mut::<u16>(span) {
-            blend_rgb565_lut_words(words, lut);
-        } else {
-            blend_rgb565_lut_bytes(span, lut);
-        }
-        return;
+fn fill_rgb565_lut_row(span: &mut [u8], lut: &Rgb565BlendLut) {
+    if let Some(words) = aligned_words_mut::<u16>(span) {
+        blend_rgb565_lut_words(words, lut);
+    } else {
+        blend_rgb565_lut_bytes(span, lut);
     }
+}
+
+#[inline]
+fn fill_rgb565_row(span: &mut [u8], r: u32, g: u32, b: u32, a: u32) {
     #[cfg(not(pocket_simd_blend))]
     if let Some(words) = aligned_words_mut::<u16>(span) {
         blend_rgb565_fill_words_le(words, r, g, b, a);
@@ -1128,6 +1129,11 @@ fn fill_rgb565_row(span: &mut [u8], lut: Option<&Rgb565BlendLut>, r: u32, g: u32
         let done = super::span::fill_565_bytes(span, color);
         &mut span[2 * done..]
     };
+    fill_rgb565_scalar_bytes(span, r, g, b, a);
+}
+
+#[inline]
+fn fill_rgb565_scalar_bytes(span: &mut [u8], r: u32, g: u32, b: u32, a: u32) {
     for pixel in span.as_chunks_mut::<2>().0 {
         blend_rgb565_bytes(pixel, r, g, b, a);
     }
@@ -1211,12 +1217,29 @@ impl RenderTarget for SurfaceTarget<'_> {
             return;
         }
         if self.format == PixelFormat::Rgb565 {
-            let lut = use_rgb565_lut(row_pixels, rows).then(|| Rgb565BlendLut::new(r, g, b, a));
+            if use_rgb565_lut(row_pixels, rows) {
+                let lut = Rgb565BlendLut::new(r, g, b, a);
+                for y in c.y0..c.y1 {
+                    let local = self.local_offset((y * stride + c.x0) as usize, row_pixels);
+                    let span = &mut self.pixels[local..local + row_pixels * 2];
+                    fill_rgb565_lut_row(span, &lut);
+                }
+                return;
+            }
+            #[cfg(pocket_simd_blend)]
+            if !super::span::can_fill_565(row_pixels) {
+                for y in c.y0..c.y1 {
+                    let local = self.local_offset((y * stride + c.x0) as usize, row_pixels);
+                    let span = &mut self.pixels[local..local + row_pixels * 2];
+                    fill_rgb565_scalar_bytes(span, r, g, b, a);
+                }
+                return;
+            }
             for y in c.y0..c.y1 {
                 let start = (y * stride + c.x0) as usize;
                 let local = self.local_offset(start, row_pixels);
                 let span = &mut self.pixels[local..local + row_pixels * 2];
-                fill_rgb565_row(span, lut.as_ref(), r, g, b, a);
+                fill_rgb565_row(span, r, g, b, a);
             }
             return;
         }
@@ -1237,8 +1260,11 @@ impl RenderTarget for SurfaceTarget<'_> {
         let span = &mut self.pixels[local..local + len * self.bytes_per_pixel];
         match self.format {
             PixelFormat::Rgb565 => {
-                let lut = use_rgb565_lut(len, 1).then(|| Rgb565BlendLut::new(r, g, b, a));
-                fill_rgb565_row(span, lut.as_ref(), r, g, b, a);
+                if use_rgb565_lut(len, 1) {
+                    fill_rgb565_lut_row(span, &Rgb565BlendLut::new(r, g, b, a));
+                } else {
+                    fill_rgb565_row(span, r, g, b, a);
+                }
             }
             PixelFormat::Rgba8888 => blend_rgba_fill_span::<false>(span, r, g, b, a),
             PixelFormat::Argb8888 => blend_rgba_fill_span::<true>(span, r, g, b, a),

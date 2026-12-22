@@ -570,6 +570,11 @@ pub(crate) fn blend_rgb565_fill_native(
         let done = span::fill_565(pixels, [r as u8, g as u8, b as u8, a as u8]);
         &mut pixels[done..]
     };
+    blend_rgb565_fill_scalar(pixels, r, g, b, a);
+}
+
+#[inline]
+fn blend_rgb565_fill_scalar(pixels: &mut [u16], r: u32, g: u32, b: u32, a: u32) {
     let ia = 255 - a;
     let sr_a = r * a + 128;
     let sg_a = g * a + 128;
@@ -1638,6 +1643,15 @@ impl RenderTarget for Rgb565Target<'_> {
             }
             return;
         }
+        // All rows have the same clipped width. Select the scalar loop once.
+        #[cfg(pocket_simd_blend)]
+        if !span::can_fill_565(row_pixels) {
+            for y in c.y0..c.y1 {
+                let start = (y * stride + c.x0) as usize;
+                blend_rgb565_fill_scalar(&mut self.pixels[start..start + row_pixels], r, g, b, a);
+            }
+            return;
+        }
         for y in c.y0..c.y1 {
             let start = (y * stride + c.x0) as usize;
             blend_rgb565_fill_native(&mut self.pixels[start..start + row_pixels], r, g, b, a);
@@ -1815,6 +1829,23 @@ impl RenderTarget for Rgb565WindowTarget<'_> {
         self.pixels[local..local + len].fill(pack_rgb565(r, g, b));
     }
 
+    #[cfg(pocket_simd_blend)]
+    fn fill_rect_translucent(&mut self, stride: i32, c: Clip, r: u32, g: u32, b: u32, a: u32) {
+        // Translate the clipped rectangle once. The window is tightly packed.
+        let local = Clip {
+            x0: c.x0 - self.origin_x as i32,
+            x1: c.x1 - self.origin_x as i32,
+            y0: c.y0 - self.origin_y as i32,
+            y1: c.y1 - self.origin_y as i32,
+        };
+        assert_eq!(stride as usize, self.full_stride);
+        assert!(local.x0 >= 0 && local.x1 <= self.width as i32);
+        assert!(local.y0 >= 0 && local.y1 <= self.height as i32);
+        Rgb565Target { pixels: self.pixels }
+            .fill_rect_translucent(self.width as i32, local, r, g, b, a);
+    }
+
+    #[cfg(not(pocket_simd_blend))]
     fn fill_rect_translucent(
         &mut self,
         stride: i32,
@@ -1827,11 +1858,6 @@ impl RenderTarget for Rgb565WindowTarget<'_> {
         let row_pixels = (c.x1 - c.x0) as usize;
         let rows = (c.y1 - c.y0) as usize;
         if row_pixels == 0 || rows == 0 || a == 0 {
-            return;
-        }
-        #[cfg(pocket_simd_blend)]
-        if rows == 1 {
-            self.blend_fill((c.y0 * stride + c.x0) as usize, row_pixels, r, g, b, a);
             return;
         }
         if use_rgb565_lut(row_pixels, rows) {
