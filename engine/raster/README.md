@@ -45,9 +45,10 @@ boundaries; a Cargo version alone does not replace those checks.
 ## ARMv7-A NEON
 
 The optional `armv7a-neon` feature accelerates pixel fills, blending,
-modulation, RGB565 conversion/blending, RGBA8 quad sampling, and exact-magic
-Gouraud spans on little-endian ARMv7-A targets. It requires no OS services, C
-library, or external assembler. The default build uses the portable loops.
+modulation, RGB565 conversion/blending, RGBA8 quad and linear triangle sampling,
+and exact-magic Gouraud spans on little-endian ARMv7-A targets. It requires no
+OS services, C library, or external assembler. The default build uses the
+portable loops.
 
 ```toml
 [dependencies]

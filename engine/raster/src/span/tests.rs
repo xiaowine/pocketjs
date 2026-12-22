@@ -156,6 +156,30 @@ fn binary_masks_and_single_active_lanes_match_reference() {
 }
 
 #[test]
+fn transparent_prefix_ends_at_the_first_visible_pixel() {
+    let mut colors = [0x00cc_7733; 67];
+    for i in 0..colors.len() {
+        colors[i] |= 0x8100_0000;
+        check_texture::<true>(&colors, None);
+        check_texture::<false>(&colors, None);
+        colors[i] &= 0xffffff;
+    }
+}
+
+#[test]
+fn opaque_runs_stop_at_mixed_blocks_without_swapping_channels_twice() {
+    let mut colors: [u32; 65] = core::array::from_fn(|i| 0xff10_2040 + i as u32);
+    for i in 8..64 {
+        for a in [0, 1, 128, 254] {
+            colors[i] = (colors[i] & 0xffffff) | (a << 24);
+            check_texture::<false>(&colors, None);
+            check_texture::<true>(&colors, None);
+        }
+        colors[i] |= 0xff00_0000;
+    }
+}
+
+#[test]
 fn modulation_rounds_before_blending_including_tails() {
     let colors: [u32; 256] = core::array::from_fn(|i| {
         let x = i as u8;
@@ -726,6 +750,457 @@ fn bilinear_transparent_rgb_corners_match_reference() {
                 );
                 assert_eq!(actual, expected, "offset={offset} v1={v1} width={width}");
             }
+        }
+    }
+}
+
+struct SizedImage<'a> {
+    pixels: &'a [u8],
+    w: u32,
+    h: u32,
+    linear: bool,
+}
+
+impl RenderResources for SizedImage<'_> {
+    fn viewport(&self) -> (f32, f32) {
+        (96.0, 96.0)
+    }
+    fn raster_revision(&self) -> u64 {
+        0
+    }
+    fn font_atlas(&self, _: u8) -> Option<pocket_drivers::FontView<'_>> {
+        None
+    }
+    fn texture(&self, _: i32) -> Option<TexView<'_>> {
+        Some(TexView {
+            pixels: self.pixels,
+            w: self.w,
+            h: self.h,
+            format: tex_format::RGBA8,
+            palette: None,
+            linear: self.linear,
+        })
+    }
+}
+
+fn check_wide_texture<const ARGB: bool>(res: &SizedImage<'_>, words: &[u32], width: i32) {
+    let clip = Clip {
+        x0: 0,
+        y0: 0,
+        x1: width,
+        y1: 9,
+    };
+    let mut actual = vec![0x5au8; width as usize * 9 * 4 + 2];
+    let mut expected = actual.clone();
+    let end = actual.len() - 1;
+    crate::render_scaled_clipped(
+        res,
+        words,
+        &mut RgbaTarget::<ARGB> {
+            bytes: &mut actual[1..end],
+        },
+        width,
+        1,
+        clip,
+    );
+    reference::render_scaled_clipped(
+        res,
+        words,
+        &mut reference::RgbaTarget::<ARGB> {
+            bytes: &mut expected[1..end],
+        },
+        width,
+        1,
+        clip,
+    );
+    assert_eq!(
+        actual, expected,
+        "ARGB={ARGB} width={width} words={words:x?}"
+    );
+}
+
+#[test]
+fn nearest_gather_reuses_windows_across_rows_and_preserves_tails() {
+    let data = texture_bytes();
+    for offset in [0, 1] {
+        let res = SizedImage {
+            pixels: &data.0[offset..],
+            w: 128,
+            h: 3,
+            linear: false,
+        };
+        // Upscaling repeats texels. Reversal and out-of-range UVs exercise both
+        // sides of the eight-texel window, including the last partial group.
+        for width in [16, 19, 63, 65, 147] {
+            for (u0, u1) in [(0.0f32, 0.125f32), (1.0, 0.875), (-0.02, 0.1), (0.9, 1.02)] {
+                let words = [
+                    draw_op::TEX_QUAD,
+                    0,
+                    0,
+                    width | (9 << 16),
+                    u0.to_bits(),
+                    0,
+                    u1.to_bits(),
+                    1f32.to_bits(),
+                    u32::MAX,
+                ];
+                check_wide_texture::<false>(&res, &words, width as i32);
+                check_wide_texture::<true>(&res, &words, width as i32);
+            }
+        }
+    }
+}
+
+#[test]
+fn large_linear_triangles_cross_span_and_prefetch_boundaries() {
+    let mut pixels = vec![0u8; 257 * 257 * 4 + 1];
+    for (i, byte) in pixels.iter_mut().enumerate() {
+        *byte = (i * 37 + i / 11) as u8;
+    }
+    for offset in [0, 1] {
+        for (w, h) in [(256, 256), (257, 257), (1, 257), (257, 1)] {
+            let res = SizedImage {
+                pixels: &pixels[offset..offset + (w * h * 4) as usize],
+                w,
+                h,
+                linear: true,
+            };
+            for (u, v) in [(0.8f32, 0.9f32), (1.15, 1.2)] {
+                for tint in [u32::MAX, 0x8137_aff0] {
+                    let words = [
+                        draw_op::TEX_TRI,
+                        0,
+                        0,
+                        0,
+                        0,
+                        273,
+                        u.to_bits(),
+                        0,
+                        9 << 16,
+                        0,
+                        v.to_bits(),
+                        tint,
+                    ];
+                    check_wide_texture::<false>(&res, &words, 273);
+                    check_wide_texture::<true>(&res, &words, 273);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "compare identical raster workloads in portable and accelerated builds on hardware"]
+fn sampling_and_gouraud_timing() {
+    use core::hint::black_box;
+    use std::{println, time::Instant};
+
+    let pixels: Vec<u8> = (0..257 * 257 * 4)
+        .map(|i| (i * 37 + i / 11) as u8)
+        .collect();
+    let mut image = SizedImage {
+        pixels: &pixels,
+        w: 257,
+        h: 257,
+        linear: true,
+    };
+    let one = 1f32.to_bits();
+    let gouraud = [
+        draw_op::TRI,
+        0,
+        273,
+        9 << 16,
+        0xb41122ff,
+        0xb4ff8833,
+        0xb444ee99,
+    ];
+    let triangle = [
+        draw_op::TEX_TRI,
+        0,
+        0,
+        0,
+        0,
+        273,
+        one,
+        0,
+        9 << 16,
+        0,
+        one,
+        u32::MAX,
+    ];
+    let quad = [
+        draw_op::TEX_QUAD,
+        0,
+        0,
+        273 | (9 << 16),
+        0,
+        0,
+        one,
+        one,
+        u32::MAX,
+    ];
+    let clip = Clip {
+        x0: 0,
+        y0: 0,
+        x1: 273,
+        y1: 9,
+    };
+    let mut bytes = vec![0u8; 273 * 9 * 4];
+    for (name, words, linear) in [
+        ("gouraud", &gouraud[..], false),
+        ("triangle", &triangle[..], true),
+        ("bilinear", &quad[..], true),
+        ("nearest", &quad[..], false),
+    ] {
+        image.linear = linear;
+        check_wide_texture::<true>(&image, words, 273);
+        let mut samples = [0; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..64 {
+                crate::render_scaled_clipped(
+                    &image,
+                    black_box(words),
+                    &mut RgbaTarget::<true> { bytes: &mut bytes },
+                    273,
+                    1,
+                    clip,
+                );
+                black_box(&bytes);
+            }
+            *sample = start.elapsed().as_nanos() / 64;
+        }
+        samples.sort_unstable();
+        println!("{name},{} ns/draw", samples[3]);
+    }
+}
+
+#[test]
+fn tex_tri_linear_rgba8_matches_reference() {
+    let (tw, th) = (48u32, 36u32);
+    let len = (tw * th * 4) as usize;
+    let mut pixels = vec![0u8; len + 3];
+    for (i, px) in pixels[..len].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let a = match i % 7 {
+            0 => 0,
+            1 => 180,
+            _ => 255,
+        };
+        *px = [
+            (i.wrapping_mul(37) + 11) as u8,
+            (i.wrapping_mul(73) + 5) as u8,
+            (i.wrapping_mul(19) + 23) as u8,
+            a,
+        ];
+    }
+    let xy = |x: i32, y: i32| ((x as u32) & 0xffff) | (((y as u32) & 0xffff) << 16);
+    let cases: &[(
+        (i32, i32),
+        (f32, f32),
+        (i32, i32),
+        (f32, f32),
+        (i32, i32),
+        (f32, f32),
+    )] = &[
+        // Interior rotated quad (2 triangles)
+        (
+            (10, 8),
+            (0.1, 0.1),
+            (78, 22),
+            (0.85, 0.15),
+            (22, 74),
+            (0.15, 0.85),
+        ),
+        // Out-of-bounds UVs hitting both clamped borders and interior spans
+        (
+            (0, 0),
+            (-0.15, -0.2),
+            (95, 12),
+            (1.2, 0.1),
+            (16, 91),
+            (0.05, 1.15),
+        ),
+        // Narrow odd-width sliver crossing interior and right edge
+        (
+            (3, 5),
+            (0.2, 0.2),
+            (12, 40),
+            (0.99, 0.5),
+            (7, 45),
+            (0.3, 0.98),
+        ),
+    ];
+    for offset in [0usize, 1] {
+        let res = SizedImage {
+            pixels: &pixels[offset..offset + len],
+            w: tw,
+            h: th,
+            linear: true,
+        };
+        for &(p0, uv0, p1, uv1, p2, uv2) in cases {
+            for tint in [u32::MAX, 0xb4ffcc99] {
+                let words = [
+                    draw_op::TEX_TRI,
+                    0,
+                    xy(p0.0, p0.1),
+                    uv0.0.to_bits(),
+                    uv0.1.to_bits(),
+                    xy(p1.0, p1.1),
+                    uv1.0.to_bits(),
+                    uv1.1.to_bits(),
+                    xy(p2.0, p2.1),
+                    uv2.0.to_bits(),
+                    uv2.1.to_bits(),
+                    tint,
+                ];
+                let clip = Clip {
+                    x0: 1,
+                    y0: 2,
+                    x1: 93,
+                    y1: 90,
+                };
+                let buf_len = 96 * 96 * 4;
+                let mut a_rgba = vec![0x5au8; buf_len];
+                let mut e_rgba = a_rgba.clone();
+                crate::render_scaled_clipped(
+                    &res,
+                    &words,
+                    &mut RgbaTarget::<false> { bytes: &mut a_rgba },
+                    96,
+                    1,
+                    clip,
+                );
+                reference::render_scaled_clipped(
+                    &res,
+                    &words,
+                    &mut reference::RgbaTarget::<false> { bytes: &mut e_rgba },
+                    96,
+                    1,
+                    clip,
+                );
+                assert_eq!(
+                    a_rgba, e_rgba,
+                    "RGBA offset={offset} p0={p0:?} tint={tint:x}"
+                );
+
+                let mut a_argb = vec![0x37u8; buf_len];
+                let mut e_argb = a_argb.clone();
+                crate::render_scaled_clipped(
+                    &res,
+                    &words,
+                    &mut RgbaTarget::<true> { bytes: &mut a_argb },
+                    96,
+                    1,
+                    clip,
+                );
+                reference::render_scaled_clipped(
+                    &res,
+                    &words,
+                    &mut reference::RgbaTarget::<true> { bytes: &mut e_argb },
+                    96,
+                    1,
+                    clip,
+                );
+                assert_eq!(
+                    a_argb, e_argb,
+                    "ARGB offset={offset} p0={p0:?} tint={tint:x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gouraud_blend_constant_and_varying_alpha_match_reference() {
+    let image = Image {
+        pixels: &[],
+        linear: false,
+    };
+    let palettes = [
+        // Constant translucent alpha (Lab hot path)
+        (0xb411_22ffu32, 0xb4ff_8833u32, 0xb444_ee99u32),
+        // Constant opaque alpha
+        (0xff00_ff00u32, 0xffff_00ffu32, 0xff12_3456u32),
+        // Constant zero alpha
+        (0x0011_2233u32, 0x0044_5566u32, 0x0077_8899u32),
+        // Varying alpha covering 0, mid, and 255
+        (0x00ff_00ffu32, 0xff00_ff00u32, 0x807f_3c11u32),
+        // Alpha constant across each row and varying between rows
+        (0xfeff_00ffu32, 0xfe00_ff00u32, 0xff7f_3c11u32),
+    ];
+    for &(c0, c1, c2) in &palettes {
+        for width in [1i32, 7, 8, 9, 15, 16, 17, 23, 24, 25, 33, 64, 73] {
+            let h = 23i32;
+            let words = [
+                draw_op::TRI,
+                0,
+                width as u32,
+                (h as u32) << 16,
+                c0,
+                c1,
+                c2,
+                draw_op::TRI,
+                width as u32,
+                (width as u32) | ((h as u32) << 16),
+                (h as u32) << 16,
+                c1,
+                c2,
+                c0,
+            ];
+            let clip = Clip {
+                x0: 0,
+                y0: 0,
+                x1: width,
+                y1: h,
+            };
+            let stride = width as usize;
+            let mut a_rgba = vec![0x33u8; stride * h as usize * 4 + 3];
+            let mut e_rgba = a_rgba.clone();
+            crate::render_scaled_clipped(
+                &image,
+                &words,
+                &mut RgbaTarget::<false> {
+                    bytes: &mut a_rgba[1..1 + stride * h as usize * 4],
+                },
+                width,
+                1,
+                clip,
+            );
+            reference::render_scaled_clipped(
+                &image,
+                &words,
+                &mut reference::RgbaTarget::<false> {
+                    bytes: &mut e_rgba[1..1 + stride * h as usize * 4],
+                },
+                width,
+                1,
+                clip,
+            );
+            assert_eq!(a_rgba, e_rgba, "RGBA c0={c0:x} width={width}");
+
+            let mut a_argb = vec![0x6du8; stride * h as usize * 4 + 3];
+            let mut e_argb = a_argb.clone();
+            crate::render_scaled_clipped(
+                &image,
+                &words,
+                &mut RgbaTarget::<true> {
+                    bytes: &mut a_argb[1..1 + stride * h as usize * 4],
+                },
+                width,
+                1,
+                clip,
+            );
+            reference::render_scaled_clipped(
+                &image,
+                &words,
+                &mut reference::RgbaTarget::<true> {
+                    bytes: &mut e_argb[1..1 + stride * h as usize * 4],
+                },
+                width,
+                1,
+                clip,
+            );
+            assert_eq!(a_argb, e_argb, "ARGB c0={c0:x} width={width}");
         }
     }
 }

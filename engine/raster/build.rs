@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(pocket_simd_fill)");
     println!("cargo:rustc-check-cfg=cfg(pocket_simd_blend)");
     println!("cargo:rustc-check-cfg=cfg(pocket_simd_modulate)");
+    println!("cargo:rustc-check-cfg=cfg(pocket_simd_linear)");
 
     // Each backend opts in to the operations it implements in src/span/.
     if cfg!(feature = "armv7a-neon") && armv7a_neon_available() {
@@ -17,6 +18,7 @@ fn main() {
         println!("cargo:rustc-cfg=pocket_simd_fill");
         println!("cargo:rustc-cfg=pocket_simd_blend");
         println!("cargo:rustc-cfg=pocket_simd_modulate");
+        println!("cargo:rustc-cfg=pocket_simd_linear");
     }
 }
 

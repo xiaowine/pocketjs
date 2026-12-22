@@ -1,6 +1,6 @@
 //! AAPCS32 leaf functions. Rust supplies the target's symbol spelling, ARM or
-//! Thumb mode and object format. Only caller-saved r0-r3, ip, d0-d7 and
-//! d16-d31 are modified. All paths return through lr without touching sp.
+//! Thumb mode and object format. The fused Gouraud kernels save and restore
+//! r4-r7 and d8-d13. Other kernels use only caller-saved registers.
 //!
 //! Callers supply a positive block count and eight pixels per block. Loads
 //! and stores use byte alignment, including on a clipped framebuffer row.
@@ -132,6 +132,7 @@ macro_rules! blend {
                 pld       [r1, #128]
             9:
                 vld4.8    {d0-d3}, [r1]!
+            3:
                 vceq.i8   d5, d3, d7
                 // Pack transparent and opaque lanes into two nibble masks.
                 vceq.i8   d4, d3, #0
@@ -177,7 +178,27 @@ macro_rules! blend {
                 bx        lr
             6:
                 cmn       r3, #1
-                beq       4b",
+                bne       12f
+            14:
+                vst4.8    {d0-d3}, [r0]!
+                subs      r2, r2, #1
+                beq       13f
+                cmp       r2, #5
+                blo       15f
+                pld       [r1, #128]
+            15:
+                vld4.8    {d0-d3}, [r1]!
+                vmov      r3, ip, d3
+                and       r3, r3, ip
+                cmn       r3, #1
+                // Classify the first non-opaque block without reloading it.
+                bne       3b",
+                $reorder,
+                "
+                b         14b
+            13:
+                bx        lr
+            12:",
                 store_lane!(0),
                 store_lane!(1),
                 store_lane!(2),
@@ -287,7 +308,6 @@ pub(super) unsafe extern "C" fn coverage(dst: *mut u8, src: *const u8, blocks: u
         vdup.8    d16, d4[0]
         vdup.8    d17, d4[1]
         vdup.8    d18, d4[2]
-        vmov.i8   d19, #255
         vdup.8    d20, d4[3]
         vmov.i16  q15, #128
     2:
@@ -344,7 +364,6 @@ pub(super) unsafe extern "C" fn coverage_opaque(
         vdup.8    d16, d28[0]
         vdup.8    d17, d28[1]
         vdup.8    d18, d28[2]
-        vmov.i8   d19, #255
         vmov.i16  q15, #128
     2:
         vld1.8    {d6}, [r1]!
@@ -436,3 +455,181 @@ pub(super) unsafe extern "C" fn alpha(colors: *mut u32, blocks: usize, alpha: u3
         options(raw)
     );
 }
+
+// Compute 8 pixels of exact-magic Gouraud color directly in deinterleaved
+// d20..d23 and blend into dst without an intermediate stack buffer round-trip.
+macro_rules! gouraud_channel {
+    ($qvec:literal, $lo:literal, $hi:literal, $step_lane:literal, $dst_d:literal) => {
+        concat!(
+            "vmull.u32 q8, ",
+            $lo,
+            ", d8\n",
+            "vmull.u32 q9, ",
+            $hi,
+            ", d8\n",
+            "vdup.32   q14, ",
+            $step_lane,
+            "\n",
+            "vadd.i32  ",
+            $qvec,
+            ", ",
+            $qvec,
+            ", q14\n",
+            "vuzp.32   q8, q9\n",
+            "vshl.u32  q9, q9, q6\n",
+            "vmovn.i32 d24, q9\n",
+            "vmull.u32 q8, ",
+            $lo,
+            ", d8\n",
+            "vmull.u32 q9, ",
+            $hi,
+            ", d8\n",
+            "vadd.i32  ",
+            $qvec,
+            ", ",
+            $qvec,
+            ", q14\n",
+            "vuzp.32   q8, q9\n",
+            "vshl.u32  q9, q9, q6\n",
+            "vmovn.i32 d25, q9\n",
+            "vmovn.i16 ",
+            $dst_d,
+            ", q12\n",
+        )
+    };
+}
+
+// r0 = dst, r1 = blocks (> 0, 8 px/block), r2 = &mut [u32; 4] num,
+// r3 = &[u32; 4] step, [sp+0] = magic, [sp+4] = neg_shift,
+// [sp+8] = const_alpha (1..=255 for constant alpha, or u32::MAX for varying).
+macro_rules! gouraud_blend {
+    ($name:ident, $r_dst:literal, $b_dst:literal) => {
+        #[unsafe(naked)]
+        pub(super) unsafe extern "C" fn $name(
+            dst: *mut u8,
+            blocks: usize,
+            num: *mut [u32; 4],
+            step: *const [u32; 4],
+            magic: u32,
+            neg_shift: u32,
+            const_alpha: u32,
+        ) {
+            naked_asm!(
+                "
+                push      {r4-r7, lr}
+                vpush     {d8-d13}
+                ldr       r4, [sp, #68]
+                ldr       r5, [sp, #72]
+                ldr       r6, [sp, #76]
+                vdup.32   d8, r4
+                vdup.32   q6, r5
+                mov       r7, #0
+                vmov.32   d26[0], r7
+                mov       r7, #1
+                vmov.32   d26[1], r7
+                mov       r7, #2
+                vmov.32   d27[0], r7
+                mov       r7, #3
+                vmov.32   d27[1], r7
+                vld1.32   {q5}, [r3]
+                vld1.32   {q14}, [r2]
+                vdup.32   q0, d28[0]
+                vdup.32   q12, d10[0]
+                vmla.i32  q0, q12, q13
+                vdup.32   q1, d28[1]
+                vdup.32   q12, d10[1]
+                vmla.i32  q1, q12, q13
+                vdup.32   q2, d29[0]
+                vdup.32   q12, d11[0]
+                vmla.i32  q2, q12, q13
+                vdup.32   q3, d29[1]
+                vdup.32   q12, d11[1]
+                vmla.i32  q3, q12, q13
+                vshl.i32  q5, q5, #2
+                vmov.i16  q15, #128
+                cmp       r6, #255
+                beq       5f
+                bhi       3f
+                vdup.8    d23, r6
+            2:",
+                gouraud_channel!("q0", "d0", "d1", "d10[0]", $r_dst),
+                gouraud_channel!("q1", "d2", "d3", "d10[1]", "d21"),
+                gouraud_channel!("q2", "d4", "d5", "d11[0]", $b_dst),
+                "
+                vld4.8    {d16-d19}, [r0]
+                vmvn      d24, d23
+                vmull.u8  q13, d20, d23
+                vmlal.u8  q13, d16, d24
+                vmull.u8  q14, d21, d23
+                vmlal.u8  q14, d17, d24
+                vadd.i16  q13, q13, q15
+                vadd.i16  q14, q14, q15
+                vsra.u16  q13, q13, #8
+                vsra.u16  q14, q14, #8
+                vshrn.i16 d16, q13, #8
+                vshrn.i16 d17, q14, #8
+                vmull.u8  q13, d22, d23
+                vmlal.u8  q13, d18, d24
+                vadd.i16  q13, q13, q15
+                vsra.u16  q13, q13, #8
+                vshrn.i16 d18, q13, #8
+                vmov.i8   d19, #255
+                vst4.8    {d16-d19}, [r0]!
+                subs      r1, r1, #1
+                bne       2b
+                b         4f
+            5:
+                vmov.i8   d23, #255
+            6:",
+                gouraud_channel!("q0", "d0", "d1", "d10[0]", $r_dst),
+                gouraud_channel!("q1", "d2", "d3", "d10[1]", "d21"),
+                gouraud_channel!("q2", "d4", "d5", "d11[0]", $b_dst),
+                "
+                vst4.8    {d20-d23}, [r0]!
+                subs      r1, r1, #1
+                bne       6b
+                b         4f
+            3:",
+                gouraud_channel!("q0", "d0", "d1", "d10[0]", $r_dst),
+                gouraud_channel!("q1", "d2", "d3", "d10[1]", "d21"),
+                gouraud_channel!("q2", "d4", "d5", "d11[0]", $b_dst),
+                gouraud_channel!("q3", "d6", "d7", "d11[1]", "d23"),
+                "
+                vld4.8    {d16-d19}, [r0]
+                vmvn      d24, d23
+                vceq.i8   d25, d23, #0
+                vmull.u8  q13, d20, d23
+                vmlal.u8  q13, d16, d24
+                vmull.u8  q14, d21, d23
+                vmlal.u8  q14, d17, d24
+                vadd.i16  q13, q13, q15
+                vadd.i16  q14, q14, q15
+                vsra.u16  q13, q13, #8
+                vsra.u16  q14, q14, #8
+                vshrn.i16 d16, q13, #8
+                vshrn.i16 d17, q14, #8
+                vmull.u8  q13, d22, d23
+                vmlal.u8  q13, d18, d24
+                vadd.i16  q13, q13, q15
+                vsra.u16  q13, q13, #8
+                vshrn.i16 d18, q13, #8
+                vorn      d19, d19, d25
+                vst4.8    {d16-d19}, [r0]!
+                subs      r1, r1, #1
+                bne       3b
+            4:
+                vst1.32   {d0[0]}, [r2]!
+                vst1.32   {d2[0]}, [r2]!
+                vst1.32   {d4[0]}, [r2]!
+                vst1.32   {d6[0]}, [r2]
+                vpop      {d8-d13}
+                pop       {r4-r7, lr}
+                bx        lr",
+                options(raw)
+            );
+        }
+    };
+}
+
+gouraud_blend!(gouraud_blend_rgba, "d20", "d22");
+gouraud_blend!(gouraud_blend_argb, "d22", "d20");

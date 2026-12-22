@@ -293,6 +293,21 @@ impl<T: RenderTarget> RenderTarget for OffsetTarget<T> {
     fn blend_span(&mut self, start: usize, colors: &[u32]) {
         self.inner.blend_span(start - self.base, colors);
     }
+    #[cfg(pocket_simd_blend)]
+    #[inline(always)]
+    fn blend_gouraud_magic(
+        &mut self,
+        start: usize,
+        len: usize,
+        num: &mut [u32; 4],
+        step: &[u32; 4],
+        magic: u32,
+        shift: u32,
+        const_alpha: u32,
+    ) -> usize {
+        self.inner
+            .blend_gouraud_magic(start - self.base, len, num, step, magic, shift, const_alpha)
+    }
     #[inline(always)]
     fn blend_coverage(&mut self, start: usize, coverages: &[u8], r: u32, g: u32, b: u32, a: u32) {
         self.inner
@@ -1241,6 +1256,30 @@ impl RenderTarget for SurfaceTarget<'_> {
             PixelFormat::Rgba8888 => blend_rgba_span_colors::<false>(span, colors),
             PixelFormat::Argb8888 => blend_rgba_span_colors::<true>(span, colors),
             _ => unreachable!("surface format validated before rendering"),
+        }
+    }
+
+    #[cfg(pocket_simd_blend)]
+    fn blend_gouraud_magic(
+        &mut self,
+        start: usize,
+        len: usize,
+        num: &mut [u32; 4],
+        step: &[u32; 4],
+        magic: u32,
+        shift: u32,
+        const_alpha: u32,
+    ) -> usize {
+        let local = self.local_offset(start, len);
+        let span = &mut self.pixels[local..local + len * self.bytes_per_pixel];
+        match self.format {
+            PixelFormat::Rgba8888 => {
+                super::span::gouraud_blend::<false>(span, num, step, magic, shift, const_alpha)
+            }
+            PixelFormat::Argb8888 => {
+                super::span::gouraud_blend::<true>(span, num, step, magic, shift, const_alpha)
+            }
+            _ => 0,
         }
     }
 

@@ -4,48 +4,13 @@
 mod kernels;
 mod nearest;
 pub(crate) use nearest::Nearest;
-#[cfg(pocket_simd_blend)]
-mod linear;
+#[cfg(pocket_simd_linear)]
+pub(crate) mod linear;
 
 const LANES: usize = 8;
 pub(super) const MIN_FILL: usize = LANES;
 pub(super) const MIN_BLEND: usize = 2 * LANES;
-const MIN_MODULATE: usize = 2 * LANES;
-#[cfg(pocket_simd_blend)]
-#[inline]
-pub(super) unsafe fn linear_rgba8(
-    pixels: *const u8,
-    row0: usize,
-    row1: usize,
-    columns: *const super::LinearColumn,
-    count: usize,
-    fy: u32,
-    colors: *mut u32,
-) -> usize {
-    if count < LANES {
-        return 0;
-    }
-    // SAFETY: caller guarantees all clamped texel coordinates and `count`
-    // valid source and destination entries; the kernel reads no padding.
-    unsafe { linear::linear_rgba8(pixels, row0, row1, columns, count, fy, colors) }
-}
-
-#[cfg(pocket_simd_blend)]
-#[inline]
-pub(super) unsafe fn linear_horiz_rgba8(
-    pixels: *const u8,
-    row0: usize,
-    columns: *const super::LinearColumn,
-    count: usize,
-    colors: *mut u32,
-) -> usize {
-    if count < LANES {
-        return 0;
-    }
-    // SAFETY: same preconditions as `linear_rgba8`.
-    unsafe { linear::linear_horiz_rgba8(pixels, row0, columns, count, colors) }
-}
-
+pub(super) const MIN_MODULATE: usize = 2 * LANES;
 #[inline]
 pub(super) fn fill(pixels: &mut [[u8; 4]], color: [u8; 4]) -> usize {
     if pixels.len() < MIN_FILL {
@@ -159,18 +124,34 @@ pub(super) fn gouraud(
     magic: u32,
     shift: u32,
 ) {
-    if out.is_empty() {
-        return;
+    if !out.is_empty() {
+        // SAFETY: `out` has space for one packed pixel per iteration.
+        unsafe {
+            write_gouraud::<false>(out.as_mut_ptr().cast(), out.len(), num, step, magic, shift);
+        }
     }
-    // SAFETY: Nonempty out, one word per iteration. Both numerator and step
-    // arrays remain valid for the duration of the loop. `q0-q3` and `q8-q12`
-    // are caller-saved AAPCS32 NEON registers.
+}
+
+// `dst` must be writable for `len` nonzero packed pixels and disjoint from
+// `num` and `step`. The NEON lane store accepts byte-aligned destinations.
+#[inline]
+unsafe fn write_gouraud<const ARGB: bool>(
+    dst: *mut u8,
+    len: usize,
+    num: &mut [u32; 4],
+    step: &[u32; 4],
+    magic: u32,
+    shift: u32,
+) {
     unsafe {
         core::arch::asm!(
             "vld1.32 {{q0}}, [{num}]",
             "vld1.32 {{q1}}, [{step}]",
             "vdup.32 d16, {magic}",
             "vdup.32 q9, {shift}",
+            ".if {argb}",
+            "vdup.32 d25, {order}",
+            ".endif",
             "2:",
             "vmull.u32 q2, d0, d16",
             "vmull.u32 q3, d1, d16",
@@ -179,6 +160,9 @@ pub(super) fn gouraud(
             "vshl.u32 q10, q3, q9",
             "vmovn.i32 d22, q10",
             "vmovn.i16 d24, q11",
+            ".if {argb}",
+            "vtbl.8 d24, {{d24}}, d25",
+            ".endif",
             "subs {n}, {n}, #1",
             "vst1.32 {{d24[0]}}, [{dst}]!",
             "bne 2b",
@@ -187,8 +171,10 @@ pub(super) fn gouraud(
             step = in(reg) step.as_ptr(),
             magic = in(reg) magic,
             shift = in(reg) shift.wrapping_neg(),
-            n = inout(reg) out.len() => _,
-            dst = inout(reg) out.as_mut_ptr() => _,
+            argb = const ARGB as u8,
+            order = in(reg) if ARGB { u32::from_le_bytes([2, 1, 0, 3]) } else { 0 },
+            n = inout(reg) len => _,
+            dst = inout(reg) dst => _,
             out("q0") _,
             out("q1") _,
             out("q2") _,
@@ -201,6 +187,49 @@ pub(super) fn gouraud(
             options(nostack)
         );
     }
+}
+
+#[inline]
+pub(super) fn gouraud_blend<const ARGB: bool>(
+    dst: &mut [[u8; 4]],
+    num: &mut [u32; 4],
+    step: &[u32; 4],
+    magic: u32,
+    shift: u32,
+    const_alpha: u32,
+) -> usize {
+    let len = dst.len();
+    if const_alpha == 255 && len != 0 && len < 3 * LANES {
+        // Short opaque spans fit the single-pixel loop without the block setup
+        // or an intermediate color buffer. The interpolated alpha is 255.
+        // SAFETY: `dst` has `len` packed pixels and holds no input arrays.
+        unsafe { write_gouraud::<ARGB>(dst.as_mut_ptr().cast(), len, num, step, magic, shift) };
+        return len;
+    }
+
+    let blocks = len / LANES;
+    if blocks == 0 {
+        return 0;
+    }
+    let kernel = if ARGB {
+        kernels::gouraud_blend_argb
+    } else {
+        kernels::gouraud_blend_rgba
+    };
+    // SAFETY: Each block reads and writes exactly 32 bytes inside `dst` with
+    // byte alignment; `num` and `step` remain valid and disjoint from `dst`.
+    unsafe {
+        kernel(
+            dst.as_mut_ptr().cast(),
+            blocks,
+            num,
+            step,
+            magic,
+            shift.wrapping_neg(),
+            const_alpha,
+        );
+    }
+    blocks * LANES
 }
 
 #[cfg(test)]

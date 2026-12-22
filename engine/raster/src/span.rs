@@ -19,10 +19,12 @@ use armv7a_neon as backend;
 #[cfg(pocket_simd_blend)]
 pub(super) use backend::Nearest;
 
-#[cfg(all(pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
+#[cfg(pocket_simd_linear)]
+pub(super) use backend::linear;
+
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct LinearColumn {
+#[derive(Clone, Copy, Default)]
+pub(super) struct LinearColumn {
     pub x0: u16,
     pub x1: u16,
     pub fx: u16,
@@ -31,35 +33,8 @@ pub(crate) struct LinearColumn {
 pub(super) const MIN_BLEND: usize = backend::MIN_BLEND;
 #[cfg(pocket_simd_fill)]
 pub(super) const MIN_FILL: usize = backend::MIN_FILL;
-
-#[cfg(all(pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
-#[inline]
-pub(super) unsafe fn linear_rgba8(
-    pixels: *const u8,
-    row0: usize,
-    row1: usize,
-    columns: *const LinearColumn,
-    count: usize,
-    fy: u32,
-    colors: *mut u32,
-) -> usize {
-    // SAFETY: forwarded to the NEON backend; the caller establishes slice
-    // bounds for all coordinates and the output batch.
-    unsafe { backend::linear_rgba8(pixels, row0, row1, columns, count, fy, colors) }
-}
-
-#[cfg(all(pocket_simd_backend = "armv7a_neon", pocket_simd_blend))]
-#[inline]
-pub(super) unsafe fn linear_horiz_rgba8(
-    pixels: *const u8,
-    row0: usize,
-    columns: *const LinearColumn,
-    count: usize,
-    colors: *mut u32,
-) -> usize {
-    // SAFETY: forwarded to the NEON backend; caller establishes slice bounds.
-    unsafe { backend::linear_horiz_rgba8(pixels, row0, columns, count, colors) }
-}
+#[cfg(pocket_simd_modulate)]
+pub(super) const MIN_MODULATE: usize = backend::MIN_MODULATE;
 
 #[cfg(pocket_simd_blend)]
 #[inline]
@@ -76,7 +51,7 @@ pub(super) fn expand_565<'d, 's>(
 #[inline]
 pub(super) fn blend_565(dst: &mut [u16], src: &[[u8; 4]]) -> usize {
     // SAFETY: little-endian backend invariant is enforced by build.rs;
-    // u16 slices have the exact same byte representation and weaker alignment as u8.
+    // The byte view requires less alignment than the original u16 slice.
     const { assert!(cfg!(target_endian = "little")) };
     let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len() * 2) };
     backend::blend_565(bytes, src)
@@ -100,6 +75,26 @@ pub(super) fn gouraud(
     backend::gouraud(out, num, step, magic, shift)
 }
 
+#[cfg(pocket_simd_blend)]
+#[inline]
+pub(super) fn gouraud_blend<const ARGB: bool>(
+    dst: &mut [u8],
+    num: &mut [u32; 4],
+    step: &[u32; 4],
+    magic: u32,
+    shift: u32,
+    const_alpha: u32,
+) -> usize {
+    backend::gouraud_blend::<ARGB>(
+        dst.as_chunks_mut::<4>().0,
+        num,
+        step,
+        magic,
+        shift,
+        const_alpha,
+    )
+}
+
 /// The caller has already handled transparent and opaque fills. Pass the
 /// colour in destination order so both formats share one long-row kernel.
 #[cfg(pocket_simd_fill)]
@@ -119,6 +114,20 @@ pub(super) fn rgba_bytes(colors: &[u32]) -> &[[u8; 4]] {
     // [u8; 4] has the same size as u32, weaker alignment and no invalid bits.
     const { assert!(cfg!(target_endian = "little")) };
     unsafe { core::slice::from_raw_parts(colors.as_ptr().cast(), colors.len()) }
+}
+
+#[cfg(pocket_simd_blend)]
+#[inline]
+pub(super) fn blend_colors<const ARGB: bool>(dst: &mut [u8], colors: &[u32]) -> usize {
+    // Reduce alpha in packed words, without deinterleaving the color channels.
+    // Check both endpoints before scanning a potentially transparent row.
+    let len = colors.len();
+    if (colors[0] | colors[len - 1]) >> 24 == 0
+        && colors.iter().fold(0, |bits, &c| bits | c) >> 24 == 0
+    {
+        return len;
+    }
+    blend_prefix::<ARGB>(dst, rgba_bytes(colors))
 }
 
 #[cfg(pocket_simd_blend)]

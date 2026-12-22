@@ -18,10 +18,13 @@ Accelerated operations:
 - RGB565/BGR565 expansion (8-pixel blocks) and RGBA8-over-RGB565 blending (`MIN_BLEND = 16` pixels)
 - Banded nearest-neighbor RGBA8 table gather
 - Two-pixel RGBA8 horizontal and bilinear quad sampling
-- Exact-magic Gouraud triangle spans
+- Bilinear RGBA8 triangle sampling in four-pixel groups, including rotated textures
+- Exact-magic Gouraud triangle spans with fused RGBA8888 and ARGB8888 blending
 
-Rotated bilinear triangle sampling (`tex_tri_linear`), clipping, and palette
-lookup remain on the portable path.
+Clipping, palette lookup and the direct RGB565 triangle writer remain portable.
+Nearest RGBA8 gather requires at least four rows and 16 pixels per band. Each
+four-pixel group must fit in an eight-texel window. Linear triangle sampling
+uses the rasterizer's 64-pixel span size, with 512 bytes of tap storage.
 
 ### Verification
 
@@ -36,9 +39,16 @@ sh engine/raster/tests/qemu-arm.sh -- span::
 sh engine/raster/tests/qemu-arm.sh
 ```
 
-The script builds with `--features armv7a-neon` in two modes to exercise Cargo
-feature unification: a NEON build run on emulated Cortex-A7 and Cortex-A15, and
-a baseline build run on Cortex-A9 with NEON disabled.
+For a local emulator, set `QEMU_ARM` to the absolute path of `qemu-arm` and
+`QEMU_LD_PREFIX` to the ARM sysroot. Set `CC_armv7_unknown_linux_gnueabihf`
+to select a cross-linker outside `PATH`.
+
+Both builds enable `armv7a-neon` to exercise Cargo feature unification. QEMU
+runs the accelerated build on Cortex-A7 and Cortex-A15 and the portable build
+on Cortex-A9 with NEON disabled. The script checks backend selection and
+reports failure after all configurations have run. The `span::` filter covers
+kernel comparisons only. Run without a filter to include full-frame differential
+and driver tests.
 
 ### Threshold timing
 
@@ -51,6 +61,12 @@ selected backend in one binary (median nanoseconds per pixel). It covers
 RUSTFLAGS='-C target-feature=+neon' cargo test --release -p pocket-raster \
     --features armv7a-neon --lib span_timing -- --ignored --nocapture
 ```
+
+For nearest and bilinear quads, linear triangles and translucent Gouraud
+triangles, run `sampling_and_gouraud_timing` with `--ignored --nocapture`
+on the same hardware with and without `--features armv7a-neon`. Keep the
+same compiler flags. Each workload checks the rendered pixels against the
+reference before reporting median nanoseconds per draw.
 
 ## Adding a span backend
 
