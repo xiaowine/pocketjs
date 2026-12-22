@@ -852,7 +852,7 @@ fn nearest_gather_reuses_windows_across_rows_and_preserves_tails() {
 }
 
 #[test]
-fn large_linear_triangles_cross_span_and_prefetch_boundaries() {
+fn large_linear_triangles_cross_spans_and_clamp_edges() {
     let mut pixels = vec![0u8; 257 * 257 * 4 + 1];
     for (i, byte) in pixels.iter_mut().enumerate() {
         *byte = (i * 37 + i / 11) as u8;

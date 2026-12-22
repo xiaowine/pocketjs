@@ -283,15 +283,27 @@ fn blend_rgba_fill_portable<const ARGB: bool>(span: &mut [u8], r: u32, g: u32, b
 #[inline]
 pub(crate) fn blend_rgba_span_colors<const ARGB: bool>(span: &mut [u8], colors: &[u32]) {
     #[cfg(pocket_simd_blend)]
-    let (span, colors) = if colors.len() >= span::MIN_BLEND {
-        let done = span::blend_colors::<ARGB>(span, colors);
-        (&mut span[done * 4..], &colors[done..])
-    } else {
-        (span, colors)
-    };
+    {
+        // The kernel already classifies alpha. Blend the remaining 0..7
+        // pixels directly without a second pass over their alpha bytes.
+        let done = span::blend_prefix::<ARGB>(span, span::rgba_bytes(colors));
+        if done < colors.len() {
+            blend_rgba_pixels::<ARGB>(&mut span[done * 4..], &colors[done..]);
+        }
+    }
+    #[cfg(not(pocket_simd_blend))]
     blend_rgba_colors_portable::<ARGB>(span, colors);
 }
 
+#[inline]
+fn blend_rgba_pixels<const ARGB: bool>(span: &mut [u8], colors: &[u32]) {
+    for (pixel, &color) in span.as_chunks_mut::<4>().0.iter_mut().zip(colors) {
+        let (r, g, b, a) = channels(color);
+        blend_rgba_pixel::<ARGB>(pixel, r, g, b, a);
+    }
+}
+
+#[cfg(any(test, not(pocket_simd_blend)))]
 #[inline]
 fn blend_rgba_colors_portable<const ARGB: bool>(span: &mut [u8], colors: &[u32]) {
     if colors.is_empty() {
@@ -337,10 +349,7 @@ fn blend_rgba_colors_portable<const ARGB: bool>(span: &mut [u8], colors: &[u32])
             }
         }
     } else {
-        for (pixel, &color) in span.as_chunks_mut::<4>().0.iter_mut().zip(colors) {
-            let (r, g, b, a) = channels(color);
-            blend_rgba_pixel::<ARGB>(pixel, r, g, b, a);
-        }
+        blend_rgba_pixels::<ARGB>(span, colors);
     }
 }
 
@@ -3653,7 +3662,7 @@ enum Packed565<'a> {
 trait Fetch: Copy {
     fn fetch(self, index: usize) -> u32;
 
-    #[cfg(pocket_simd_linear)]
+    #[cfg(any(pocket_simd_linear, pocket_simd_modulate))]
     #[inline(always)]
     fn rgba8(&self) -> Option<&[u8]> {
         None
@@ -3760,7 +3769,7 @@ impl Fetch for FetchRgba8888Words<'_> {
         u32::from_le(self.0[index])
     }
 
-    #[cfg(pocket_simd_linear)]
+    #[cfg(any(pocket_simd_linear, pocket_simd_modulate))]
     #[inline(always)]
     fn rgba8(&self) -> Option<&[u8]> {
         Some(span::rgba_bytes(self.0).as_flattened())
@@ -3774,7 +3783,7 @@ impl Fetch for FetchRgba8888Bytes<'_> {
         u32::from_le_bytes([self.0[o], self.0[o + 1], self.0[o + 2], self.0[o + 3]])
     }
 
-    #[cfg(pocket_simd_linear)]
+    #[cfg(any(pocket_simd_linear, pocket_simd_modulate))]
     #[inline(always)]
     fn rgba8(&self) -> Option<&[u8]> {
         Some(self.0)
@@ -3821,7 +3830,10 @@ fn modulate_color(color: u32, [mr, mg, mb, ma]: [u32; 4]) -> u32 {
 #[inline]
 fn modulate_span(colors: &mut [u32], m: [u32; 4]) {
     #[cfg(pocket_simd_modulate)]
-    let colors = span::modulate_tail(colors, m);
+    let colors = {
+        let done = span::modulate_prefix(colors, None, m);
+        &mut colors[done..]
+    };
     for color in colors {
         *color = modulate_color(*color, m);
     }
@@ -6135,6 +6147,17 @@ fn tex_quad_nearest<T: RenderTarget, F: Fetch>(
             }
             if unit_step {
                 let base = row as usize + tx0;
+                #[cfg(pocket_simd_modulate)]
+                if let (Some(m), Some(pixels)) = (batch_mod, fetch.rgba8()) {
+                    // Load contiguous texels directly into the modulation kernel.
+                    let src = &pixels[base * 4..];
+                    let done = span::modulate_prefix(&mut colors[..count], Some(src), m);
+                    for (i, color) in colors[done..count].iter_mut().enumerate() {
+                        *color = modulate_color(fetch.fetch(base + done + i), m);
+                    }
+                    target.blend_span(start, &colors[..count]);
+                    continue;
+                }
                 if let Some(m) = post_mod {
                     for (i, color) in colors[..count].iter_mut().enumerate() {
                         *color = modulate_color(fetch.fetch(base + i), m);

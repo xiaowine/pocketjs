@@ -12,10 +12,10 @@ target architecture, endianness, and `neon` target feature (including
 Accelerated operations:
 
 - Translucent fills (`MIN_FILL = 8` pixels)
-- RGBA8888 and ARGB8888 blending (`MIN_BLEND = 16` pixels)
+- RGBA8888 and ARGB8888 blending (8-pixel blocks)
 - A8 coverage blending (8-pixel blocks)
-- Color and alpha modulation (`MIN_MODULATE = 16` pixels)
-- RGB565/BGR565 expansion (8-pixel blocks) and RGBA8-over-RGB565 blending (`MIN_BLEND = 16` pixels)
+- Color and alpha modulation in place or from contiguous RGBA8 texels (`MIN_MODULATE = 16` pixels)
+- RGB565/BGR565 expansion (8-pixel blocks) and RGBA8-over-RGB565 blending (`MIN_BLEND_565 = 16` pixels)
 - Banded nearest-neighbor RGBA8 table gather
 - Two-pixel RGBA8 horizontal and bilinear quad sampling
 - Bilinear RGBA8 triangle sampling in four-pixel groups, including rotated textures
@@ -54,8 +54,7 @@ and driver tests.
 
 Run `span_timing` on target hardware to compare portable loops and the
 selected backend in one binary (median nanoseconds per pixel). It covers
-`fill`, `blend`, and `modulate` to validate `MIN_FILL`, `MIN_BLEND`, and
-`MIN_MODULATE`.
+`fill`, `blend`, and `modulate` to validate their crossover thresholds.
 
 ```sh
 RUSTFLAGS='-C target-feature=+neon' cargo test --release -p pocket-raster \

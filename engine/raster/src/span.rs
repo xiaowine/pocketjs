@@ -29,8 +29,6 @@ pub(super) struct LinearColumn {
     pub x1: u16,
     pub fx: u16,
 }
-#[cfg(pocket_simd_blend)]
-pub(super) const MIN_BLEND: usize = backend::MIN_BLEND;
 #[cfg(pocket_simd_fill)]
 pub(super) const MIN_FILL: usize = backend::MIN_FILL;
 #[cfg(pocket_simd_modulate)]
@@ -118,27 +116,12 @@ pub(super) fn rgba_bytes(colors: &[u32]) -> &[[u8; 4]] {
 
 #[cfg(pocket_simd_blend)]
 #[inline]
-pub(super) fn blend_colors<const ARGB: bool>(dst: &mut [u8], colors: &[u32]) -> usize {
-    // Reduce alpha in packed words, without deinterleaving the color channels.
-    // Check both endpoints before scanning a potentially transparent row.
-    let len = colors.len();
-    if (colors[0] | colors[len - 1]) >> 24 == 0
-        && colors.iter().fold(0, |bits, &c| bits | c) >> 24 == 0
-    {
-        return len;
-    }
-    blend_prefix::<ARGB>(dst, rgba_bytes(colors))
-}
-
-#[cfg(pocket_simd_blend)]
-#[inline]
 pub(super) fn blend_prefix<const ARGB: bool>(dst: &mut [u8], src: &[[u8; 4]]) -> usize {
     backend::blend::<ARGB>(dst.as_chunks_mut::<4>().0, src)
 }
 
 #[cfg(pocket_simd_modulate)]
 #[inline]
-pub(super) fn modulate_tail(colors: &mut [u32], tint: [u32; 4]) -> &mut [u32] {
-    let done = backend::modulate(colors, tint);
-    &mut colors[done..]
+pub(super) fn modulate_prefix(colors: &mut [u32], src: Option<&[u8]>, tint: [u32; 4]) -> usize {
+    backend::modulate(colors, src, tint)
 }

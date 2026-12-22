@@ -409,13 +409,18 @@ pub(super) unsafe extern "C" fn coverage_opaque(
 
 // Repeating the packed tint every four bytes avoids deinterleaving RGBA.
 #[unsafe(naked)]
-pub(super) unsafe extern "C" fn modulate(colors: *mut u32, blocks: usize, tint: u32) {
+pub(super) unsafe extern "C" fn modulate(
+    colors: *mut u32,
+    blocks: usize,
+    tint: u32,
+    src: *const u8,
+) {
     naked_asm!(
         "
         vdup.32   d4, r2
         vmov.i16  q15, #128
     2:
-        vld1.8    {d0-d3}, [r0]
+        vld1.8    {d0-d3}, [r3]!
         vmull.u8  q11, d0, d4
         vmull.u8  q12, d1, d4
         vmull.u8  q13, d2, d4
@@ -437,13 +442,13 @@ pub(super) unsafe extern "C" fn modulate(colors: *mut u32, blocks: usize, tint: 
 }
 
 #[unsafe(naked)]
-pub(super) unsafe extern "C" fn alpha(colors: *mut u32, blocks: usize, alpha: u32) {
+pub(super) unsafe extern "C" fn alpha(colors: *mut u32, blocks: usize, alpha: u32, src: *const u8) {
     naked_asm!(
         "
         vdup.8    d4, r2
         vmov.i16  q15, #128
     2:
-        vld4.8    {d0-d3}, [r0]
+        vld4.8    {d0-d3}, [r3]!
         vmull.u8  q11, d3, d4
         vadd.i16  q11, q11, q15
         vsra.u16  q11, q11, #8

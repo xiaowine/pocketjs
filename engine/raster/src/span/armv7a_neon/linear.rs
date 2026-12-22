@@ -4,7 +4,6 @@ use super::super::LinearColumn;
 use crate::{TexTriangle, SPAN};
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
 struct TriLinearTap {
     off0: u32,
     fx: u16,
@@ -92,12 +91,14 @@ pub(crate) unsafe fn triangle(
         w_start,
         step,
     };
-    let mut taps = [TriLinearTap::default(); SPAN];
-    // SAFETY: count is a positive multiple of four bounded by the tap array.
-    let interior = unsafe { tri_linear_coords(&params, taps.as_mut_ptr(), count) };
+    let mut storage = core::mem::MaybeUninit::<[TriLinearTap; SPAN]>::uninit();
+    let ptr = storage.as_mut_ptr().cast::<TriLinearTap>();
+    // SAFETY: Each iteration writes two 16-byte vectors, initializing four
+    // complete taps. Only expose the written prefix, a multiple of four <= SPAN.
+    let interior = unsafe { tri_linear_coords(&params, ptr, count) };
+    let taps = unsafe { core::slice::from_raw_parts(ptr, count) };
     let drow = tri.width as usize * 4;
     let src = pixels.as_ptr();
-    let prefetch = pixels.len() > 256 * 1024;
     let mut i = 0;
     while i < count {
         // A pair needs clamped loads if either tap touches the last column or row.
@@ -116,11 +117,9 @@ pub(crate) unsafe fn triangle(
         // Each run contains complete pairs and uses the matching edge policy.
         unsafe {
             if clamped {
-                gather::<true, false>(src, drow, run, end - i, dst);
-            } else if prefetch {
-                gather::<false, true>(src, drow, run, end - i, dst);
+                gather::<true>(src, drow, run, end - i, dst);
             } else {
-                gather::<false, false>(src, drow, run, end - i, dst);
+                gather::<false>(src, drow, run, end - i, dst);
             }
         }
         i = end;
@@ -450,7 +449,7 @@ unsafe fn tri_linear_coords(
 // Each call processes at least one complete pair. In clamped runs, the low
 // bits of off0 indicate a repeated column (bit 0) or row (bit 1).
 #[inline]
-unsafe fn gather<const CLAMP: bool, const PREFETCH: bool>(
+unsafe fn gather<const CLAMP: bool>(
     pixels: *const u8,
     drow: usize,
     taps: *const TriLinearTap,
@@ -464,7 +463,6 @@ unsafe fn gather<const CLAMP: bool, const PREFETCH: bool>(
     unsafe {
         core::arch::asm!(
             "vld1.8 {{d20}}, [{t1}]",
-            "vmov.i16 q11, #256",
             "2:",
             ".if {clamp}",
             "ldr {t1}, [{taps}, #0]",
@@ -552,52 +550,32 @@ unsafe fn gather<const CLAMP: bool, const PREFETCH: bool>(
             "vld1.16 {{d25[]}}, [{t1}]!",
             "vld1.16 {{d29[]}}, [{t1}]",
             "add {taps}, {taps}, #16",
-            // taps has advanced one pair. Only prefetch a complete future pair.
-            ".if {prefetch}",
-            "cmp {pairs}, #8",
-            "blo 3f",
-            "ldr {t1}, [{taps}, #96]",
-            "add {t1}, {pixels}, {t1}",
-            "pld [{t1}]",
-            "add {t1}, {t1}, {drow}",
-            "pld [{t1}]",
-            "ldr {t2}, [{taps}, #104]",
-            "add {t2}, {pixels}, {t2}",
-            "pld [{t2}]",
-            "add {t2}, {t2}, {drow}",
-            "pld [{t2}]",
-            "3:",
-            ".endif",
             "vtrn.32 d0, d1",
             "vtrn.32 d2, d3",
-            "vsub.i16 q13, q11, q12",
-            "vsub.i16 q15, q11, q14",
-            "vmovl.u8 q2, d0",
-            "vmovl.u8 q3, d1",
-            "vmovl.u8 q8, d2",
-            "vmovl.u8 q9, d3",
-            "vmul.i16 q2, q2, q13",
-            "vmul.i16 q8, q8, q13",
-            "vmla.i16 q2, q3, q12",
-            "vmla.i16 q8, q9, q12",
+            // a*256 + (b-a)*f fits u16. The low half of the multiply-add
+            // is exact even for negative differences. Truncate after each axis.
+            "vsubl.u8 q2, d1, d0",
+            "vsubl.u8 q8, d3, d2",
+            "vshll.u8 q3, d0, #8",
+            "vshll.u8 q9, d2, #8",
+            "vmla.i16 q3, q2, q12",
+            "vmla.i16 q9, q8, q12",
             "vorr d0, d0, d1",
             "vorr d2, d2, d3",
-            "vshrn.i16 d4, q2, #8",
-            "vshrn.i16 d5, q8, #8",
+            "vshrn.i16 d4, q3, #8",
+            "vshrn.i16 d5, q9, #8",
             "vorr d0, d0, d2",
-            "vmovl.u8 q3, d5",
-            "vmovl.u8 q2, d4",
+            "vsubl.u8 q3, d5, d4",
+            "vshll.u8 q8, d4, #8",
             "vtbl.8 d0, {{d0}}, d20",
-            "vmul.i16 q2, q2, q15",
-            "vmla.i16 q2, q3, q14",
+            "vmla.i16 q8, q3, q14",
             "vceq.i8 d0, d0, #0",
-            "vshrn.i16 d4, q2, #8",
+            "vshrn.i16 d4, q8, #8",
             "vbic d4, d4, d0",
             "subs {pairs}, {pairs}, #1",
             "vst1.32 {{d4}}, [{dst}]!",
             "bne 2b",
             clamp = const CLAMP as u8,
-            prefetch = const PREFETCH as u8,
             pixels = in(reg) pixels,
             drow = in(reg) drow,
             taps = inout(reg) taps => _,
@@ -612,11 +590,8 @@ unsafe fn gather<const CLAMP: bool, const PREFETCH: bool>(
             out("q8") _,
             out("q9") _,
             out("d20") _,
-            out("q11") _,
             out("q12") _,
-            out("q13") _,
             out("q14") _,
-            out("q15") _,
             options(nostack)
         );
     }
